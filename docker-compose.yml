@@ -43,16 +43,18 @@ services:
       dockerfile: docker/Dockerfile
       args:
         PHP_CLI_IMAGE: ${PHP_CLI_IMAGE:-php:8.4-cli-bookworm}
-        COMPOSER_PACKAGIST_MIRROR: ${COMPOSER_PACKAGIST_MIRROR:-}
+        PECL_REDIS_VERSION: ${PECL_REDIS_VERSION:-6.3.0}
     container_name: geoflow-init
     working_dir: /var/www/html
     env_file:
       - ./.env
     environment:
       AUTO_FIX_STORAGE_PERMISSIONS: "${AUTO_FIX_STORAGE_PERMISSIONS:-true}"
+      AUTO_INIT_ONCE: "true"
       GEOFLOW_SECURITY_FRESH_INSTALL_CONFIRMED: "true"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-REMOTE_ADDR}"
     # 交给 entrypoint 执行自动初始化（生成 APP_KEY / migrate / geoflow:install）
-    command: ["true"]
+    command: ["php", "artisan", "about"]
     volumes:
       - ./:/var/www/html
     depends_on:
@@ -64,19 +66,17 @@ services:
 
   app:
     image: geoflow-app:latest
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        PHP_CLI_IMAGE: ${PHP_CLI_IMAGE:-php:8.4-cli-bookworm}
-        COMPOSER_PACKAGIST_MIRROR: ${COMPOSER_PACKAGIST_MIRROR:-}
     container_name: geoflow-app
     working_dir: /var/www/html
     environment:
       AUTO_FIX_STORAGE_PERMISSIONS: "false"
-    command: ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8080"]
-    ports:
-      - "${APP_PORT:-18080}:8080"
+      AUTO_CACHE_VIEWS: "false"
+      GEOFLOW_LINK_POOL_THEME_SHARED_STORAGE: "true"
+      GEOFLOW_LINK_POOL_THEME_READBACK_BASE_URL: "http://web"
+      GEOFLOW_OUTBOUND_PRIVATE_TARGETS: "web:80,${GEOFLOW_OUTBOUND_PRIVATE_TARGETS:-}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-REMOTE_ADDR}"
+      PHP_CLI_SERVER_WORKERS: "4"
+    command: ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8080", "--no-reload"]
     volumes:
       - ./:/var/www/html
     depends_on:
@@ -86,21 +86,116 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  web:
+    image: nginx:1.27-alpine
+    container_name: geoflow-web
+    environment:
+      GEOFLOW_FORWARDED_PREFIX: "${GEOFLOW_FORWARDED_PREFIX:-}"
+    ports:
+      - "127.0.0.1:${APP_PORT:-18080}:80"
+    volumes:
+      - ./:/var/www/html:ro
+      - ./docker/nginx/local.conf:/etc/nginx/templates/default.conf.template:ro
+    depends_on:
+      app:
+        condition: service_started
+      reverb:
+        condition: service_started
+    restart: unless-stopped
+
   queue:
     image: geoflow-app:latest
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        PHP_CLI_IMAGE: ${PHP_CLI_IMAGE:-php:8.4-cli-bookworm}
-        COMPOSER_PACKAGIST_MIRROR: ${COMPOSER_PACKAGIST_MIRROR:-}
     container_name: geoflow-queue
     working_dir: /var/www/html
     environment:
       AUTO_FIX_STORAGE_PERMISSIONS: "false"
-    command: ["php", "-d", "memory_limit=256M", "artisan", "queue:work", "redis", "--queue=geoflow,distribution,theme-replication,default", "--sleep=1", "--tries=1", "--timeout=660", "--memory=128", "--max-jobs=100", "--max-time=3600"]
+      AUTO_CACHE_VIEWS: "false"
+      GEOFLOW_LINK_POOL_THEME_SHARED_STORAGE: "true"
+      GEOFLOW_LINK_POOL_THEME_READBACK_BASE_URL: "http://web"
+      GEOFLOW_OUTBOUND_PRIVATE_TARGETS: "web:80,${GEOFLOW_OUTBOUND_PRIVATE_TARGETS:-}"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
+    command: ["php", "-d", "memory_limit=256M", "artisan", "queue:work", "redis", "--queue=system-updates,geoflow,distribution,theme-replication,default", "--sleep=1", "--tries=1", "--timeout=930", "--memory=128", "--max-jobs=100", "--max-time=3600"]
     mem_limit: ${QUEUE_CONTAINER_MEMORY_LIMIT:-384m}
-    stop_grace_period: 690s
+    stop_grace_period: 960s
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  ai-quality-queue:
+    image: geoflow-app:latest
+    working_dir: /var/www/html
+    environment:
+      AUTO_FIX_STORAGE_PERMISSIONS: "false"
+      AUTO_CACHE_VIEWS: "false"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
+    command: ["php", "-d", "memory_limit=256M", "artisan", "geoflow:work-ai-quality", "front"]
+    mem_limit: ${AI_QUALITY_QUEUE_CONTAINER_MEMORY_LIMIT:-384m}
+    stop_grace_period: ${GEOFLOW_AI_QUALITY_STOP_GRACE_PERIOD:-260s}
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    deploy:
+      replicas: ${AI_QUALITY_QUEUE_REPLICAS:-2}
+
+  ai-quality-backfill-queue:
+    image: geoflow-app:latest
+    container_name: geoflow-ai-quality-backfill-queue
+    working_dir: /var/www/html
+    environment:
+      AUTO_FIX_STORAGE_PERMISSIONS: "false"
+      AUTO_CACHE_VIEWS: "false"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
+    command: ["php", "-d", "memory_limit=192M", "artisan", "geoflow:work-ai-quality", "backfill"]
+    mem_limit: ${AI_QUALITY_BACKFILL_QUEUE_CONTAINER_MEMORY_LIMIT:-256m}
+    stop_grace_period: ${GEOFLOW_AI_QUALITY_STOP_GRACE_PERIOD:-260s}
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  ai-quality-deadlines-queue:
+    image: geoflow-app:latest
+    container_name: geoflow-ai-quality-deadlines-queue
+    working_dir: /var/www/html
+    environment:
+      AUTO_FIX_STORAGE_PERMISSIONS: "false"
+      AUTO_OPTIMIZE: "false"
+      AUTO_CACHE_VIEWS: "false"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
+    command: ["php", "-d", "memory_limit=128M", "artisan", "geoflow:work-ai-quality", "deadlines"]
+    mem_limit: 192m
+    stop_grace_period: 40s
+    volumes:
+      - ./:/var/www/html
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  ai-optimization-queue:
+    image: geoflow-app:latest
+    container_name: geoflow-ai-optimization-queue
+    working_dir: /var/www/html
+    environment:
+      AUTO_FIX_STORAGE_PERMISSIONS: "false"
+      AUTO_CACHE_VIEWS: "false"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
+    command: ["php", "-d", "memory_limit=256M", "artisan", "geoflow:work-ai-optimization"]
+    mem_limit: ${AI_OPTIMIZATION_QUEUE_CONTAINER_MEMORY_LIMIT:-384m}
+    stop_grace_period: ${GEOFLOW_AI_QUALITY_OPTIMIZATION_STOP_GRACE_PERIOD:-910s}
     volumes:
       - ./:/var/www/html
     depends_on:
@@ -110,16 +205,13 @@ services:
 
   knowledge-queue:
     image: geoflow-app:latest
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        PHP_CLI_IMAGE: ${PHP_CLI_IMAGE:-php:8.4-cli-bookworm}
-        COMPOSER_PACKAGIST_MIRROR: ${COMPOSER_PACKAGIST_MIRROR:-}
     container_name: geoflow-knowledge-queue
     working_dir: /var/www/html
     environment:
       AUTO_FIX_STORAGE_PERMISSIONS: "false"
+      AUTO_CACHE_VIEWS: "false"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
     command: ["php", "-d", "memory_limit=160M", "artisan", "queue:work", "redis", "--queue=knowledge", "--sleep=1", "--tries=1", "--timeout=210", "--memory=128", "--max-jobs=20", "--max-time=1800"]
     mem_limit: ${KNOWLEDGE_QUEUE_CONTAINER_MEMORY_LIMIT:-256m}
     stop_grace_period: 240s
@@ -130,40 +222,15 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
-  system-update-queue:
-    image: geoflow-app:latest
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        PHP_CLI_IMAGE: ${PHP_CLI_IMAGE:-php:8.4-cli-bookworm}
-        COMPOSER_PACKAGIST_MIRROR: ${COMPOSER_PACKAGIST_MIRROR:-}
-    container_name: geoflow-system-update-queue
-    working_dir: /var/www/html
-    environment:
-      AUTO_FIX_STORAGE_PERMISSIONS: "false"
-    command: ["php", "-d", "memory_limit=256M", "artisan", "queue:work", "redis", "--queue=system-updates", "--sleep=1", "--tries=1", "--timeout=930", "--memory=256", "--max-jobs=10", "--max-time=3600"]
-    mem_limit: ${SYSTEM_UPDATE_QUEUE_CONTAINER_MEMORY_LIMIT:-384m}
-    stop_grace_period: 960s
-    volumes:
-      - ./:/var/www/html
-    depends_on:
-      init:
-        condition: service_completed_successfully
-    restart: unless-stopped
-
   scheduler:
     image: geoflow-app:latest
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        PHP_CLI_IMAGE: ${PHP_CLI_IMAGE:-php:8.4-cli-bookworm}
-        COMPOSER_PACKAGIST_MIRROR: ${COMPOSER_PACKAGIST_MIRROR:-}
     container_name: geoflow-scheduler
     working_dir: /var/www/html
     environment:
       AUTO_FIX_STORAGE_PERMISSIONS: "false"
+      AUTO_CACHE_VIEWS: "false"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
     command: ["php", "artisan", "schedule:work"]
     volumes:
       - ./:/var/www/html
@@ -174,19 +241,16 @@ services:
 
   reverb:
     image: geoflow-app:latest
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      args:
-        PHP_CLI_IMAGE: ${PHP_CLI_IMAGE:-php:8.4-cli-bookworm}
-        COMPOSER_PACKAGIST_MIRROR: ${COMPOSER_PACKAGIST_MIRROR:-}
     container_name: geoflow-reverb
     working_dir: /var/www/html
     environment:
       AUTO_FIX_STORAGE_PERMISSIONS: "false"
+      AUTO_CACHE_VIEWS: "false"
+      COMPOSER_ON_START: "false"
+      AUTO_MIGRATE: "false"
     command: ["php", "artisan", "reverb:start", "--host=0.0.0.0", "--port=8080"]
-    ports:
-      - "${REVERB_EXPOSE_PORT:-18081}:8080"
+    expose:
+      - "8080"
     volumes:
       - ./:/var/www/html
     depends_on:

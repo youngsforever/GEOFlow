@@ -4,20 +4,14 @@ namespace App\Services\GeoFlow;
 
 final class ArticleContentPromptRenderer
 {
-    /**
-     * 单篇编辑器使用自然来源表述，避免把内部证据编号写入成稿。
-     */
-    public function renderForEditor(string $title, string $keyword, ?string $promptContent, string $knowledgeContext = ''): string
+    public function renderForEditor(string $title, string $keyword, ?string $promptContent, string $knowledgeContext = '', string $imageContext = ''): string
     {
-        return $this->render($title, $keyword, $promptContent, $knowledgeContext, false);
+        return $this->render($title, $keyword, $promptContent, $knowledgeContext, $imageContext);
     }
 
-    /**
-     * Worker 保留证据编号，供后续自动化审核和来源追踪。
-     */
-    public function renderForWorker(string $title, string $keyword, ?string $promptContent, string $knowledgeContext = ''): string
+    public function renderForWorker(string $title, string $keyword, ?string $promptContent, string $knowledgeContext = '', string $imageContext = ''): string
     {
-        return $this->render($title, $keyword, $promptContent, $knowledgeContext, true);
+        return $this->render($title, $keyword, $promptContent, $knowledgeContext, $imageContext);
     }
 
     /**
@@ -28,7 +22,7 @@ final class ArticleContentPromptRenderer
         string $keyword,
         ?string $promptContent,
         string $knowledgeContext,
-        bool $includeEvidenceIds,
+        string $imageContext = '',
     ): string {
         $prompt = trim((string) $promptContent);
         $isFallbackPrompt = false;
@@ -36,24 +30,32 @@ final class ArticleContentPromptRenderer
             $prompt = "请围绕标题“{$title}”和关键词“{$keyword}”生成一篇结构清晰、语言自然的中文文章。";
             $isFallbackPrompt = true;
         }
+        $isEnglish = $this->isLikelyEnglishPrompt($prompt);
 
         $hasExplicitContextVariables = $isFallbackPrompt || $this->promptHasKnownContextVariables($prompt);
         $hasExplicitKnowledgeVariable = $this->promptHasContextVariable($prompt, 'knowledge');
+        $hasExplicitImageVariable = $this->promptHasContextVariable($prompt, 'images');
         $renderedPrompt = $this->renderPromptTemplate($prompt, [
             'title' => $title,
             'keyword' => $keyword,
             'knowledge' => $knowledgeContext,
+            'images' => $imageContext,
         ]);
 
         if (! $hasExplicitContextVariables) {
-            $renderedPrompt = $this->appendSmartPromptContext($renderedPrompt, $title, $keyword, $knowledgeContext);
-        } elseif (! $hasExplicitKnowledgeVariable) {
-            $renderedPrompt = $this->appendKnowledgeContext($renderedPrompt, $knowledgeContext);
+            $renderedPrompt = $this->appendSmartPromptContext($renderedPrompt, $title, $keyword, $knowledgeContext, $imageContext, $isEnglish);
+        } else {
+            if (! $hasExplicitKnowledgeVariable) {
+                $renderedPrompt = $this->appendKnowledgeContext($renderedPrompt, $knowledgeContext, $isEnglish);
+            }
+            if (! $hasExplicitImageVariable) {
+                $renderedPrompt = $this->appendImageContext($renderedPrompt, $imageContext, $isEnglish);
+            }
         }
 
         $finalInstructions = array_values(array_filter([
-            $this->knowledgeAttributionInstruction($renderedPrompt, $knowledgeContext, $includeEvidenceIds),
-            $this->finalPromptInstruction($renderedPrompt),
+            $this->promptHasCitationMarkerConstraint($prompt) ? '' : $this->knowledgeAttributionInstruction($isEnglish),
+            $this->finalPromptInstruction($isEnglish),
         ], static fn (string $instruction): bool => trim($instruction) !== ''));
 
         return trim($renderedPrompt)."\n\n".implode("\n", $finalInstructions);
@@ -61,8 +63,8 @@ final class ArticleContentPromptRenderer
 
     private function promptHasKnownContextVariables(string $prompt): bool
     {
-        return preg_match('/\{\{\s*(title|keyword|knowledge)\s*\}\}/iu', $prompt) === 1
-            || preg_match('/\{\{#if\s+(title|keyword|knowledge)\s*\}\}/iu', $prompt) === 1;
+        return preg_match('/\{\{\s*(title|keyword|knowledge|images)\s*\}\}/iu', $prompt) === 1
+            || preg_match('/\{\{#if\s+(title|keyword|knowledge|images)\s*\}\}/iu', $prompt) === 1;
     }
 
     private function promptHasContextVariable(string $prompt, string $name): bool
@@ -74,7 +76,7 @@ final class ArticleContentPromptRenderer
     }
 
     /**
-     * @param  array{title:string, keyword:string, knowledge:string}  $context
+     * @param  array{title:string, keyword:string, knowledge:string, images:string}  $context
      */
     private function renderPromptTemplate(string $prompt, array $context): string
     {
@@ -98,7 +100,7 @@ final class ArticleContentPromptRenderer
     }
 
     /**
-     * @param  array{title:string, keyword:string, knowledge:string}  $context
+     * @param  array{title:string, keyword:string, knowledge:string, images:string}  $context
      */
     private function promptContextValue(string $name, array $context): string
     {
@@ -106,18 +108,19 @@ final class ArticleContentPromptRenderer
             'title' => $context['title'],
             'keyword' => $context['keyword'],
             'knowledge' => $context['knowledge'],
+            'images' => $context['images'],
             default => '',
         };
     }
 
     private function isKnownPromptContextName(string $name): bool
     {
-        return in_array(mb_strtolower($name, 'UTF-8'), ['title', 'keyword', 'knowledge'], true);
+        return in_array(mb_strtolower($name, 'UTF-8'), ['title', 'keyword', 'knowledge', 'images'], true);
     }
 
-    private function appendSmartPromptContext(string $prompt, string $title, string $keyword, string $knowledgeContext): string
+    private function appendSmartPromptContext(string $prompt, string $title, string $keyword, string $knowledgeContext, string $imageContext, bool $isEnglish): string
     {
-        if ($this->isLikelyEnglishPrompt($prompt)) {
+        if ($isEnglish) {
             $lines = [
                 'Task context:',
                 '- Article title: '.$title,
@@ -129,6 +132,7 @@ final class ArticleContentPromptRenderer
                 $lines[] = '- Reference knowledge:';
                 $lines[] = $knowledgeContext;
             }
+            $lines = $this->appendImageContextLines($lines, $imageContext, true);
 
             return trim($prompt)."\n\n".implode("\n", $lines);
         }
@@ -144,51 +148,86 @@ final class ArticleContentPromptRenderer
             $lines[] = '- 参考知识：';
             $lines[] = $knowledgeContext;
         }
+        $lines = $this->appendImageContextLines($lines, $imageContext, false);
 
         return trim($prompt)."\n\n".implode("\n", $lines);
     }
 
-    private function appendKnowledgeContext(string $prompt, string $knowledgeContext): string
+    private function appendKnowledgeContext(string $prompt, string $knowledgeContext, bool $isEnglish): string
     {
         if (trim($knowledgeContext) === '') {
             return trim($prompt);
         }
 
-        if ($this->isLikelyEnglishPrompt($prompt)) {
+        if ($isEnglish) {
             return trim($prompt)."\n\nReference knowledge:\n".$knowledgeContext;
         }
 
         return trim($prompt)."\n\n【参考知识】\n".$knowledgeContext;
     }
 
-    private function finalPromptInstruction(string $prompt): string
+    private function appendImageContext(string $prompt, string $imageContext, bool $isEnglish): string
     {
-        if ($this->isLikelyEnglishPrompt($prompt)) {
+        if (trim($imageContext) === '') {
+            return trim($prompt);
+        }
+
+        return trim($prompt)."\n\n".$this->imageContextBlock($imageContext, $isEnglish);
+    }
+
+    /**
+     * @param  list<string>  $lines
+     * @return list<string>
+     */
+    private function appendImageContextLines(array $lines, string $imageContext, bool $isEnglish): array
+    {
+        if (trim($imageContext) === '') {
+            return $lines;
+        }
+
+        $lines[] = $isEnglish ? '- Available images:' : '- 可用配图（备注 | URL）：';
+
+        return [...$lines, $this->imageInsertionInstruction($isEnglish), $imageContext];
+    }
+
+    private function imageContextBlock(string $imageContext, bool $isEnglish): string
+    {
+        if ($isEnglish) {
+            return "Available images (remark | URL):\n"
+                .$this->imageInsertionInstruction(true)."\n"
+                .$imageContext;
+        }
+
+        return "【可用配图】（格式：备注 | URL）\n"
+            .$this->imageInsertionInstruction(false)."\n"
+            .$imageContext;
+    }
+
+    private function imageInsertionInstruction(bool $isEnglish): string
+    {
+        if ($isEnglish) {
+            return 'Image usage rule: when one of the listed images genuinely matches a section of the article, insert it right after that paragraph as Markdown in the exact form ![the remark](the URL), copying the URL verbatim. Insert at most one image per major section and never reuse the same image twice. If none of the images fit, do not insert any image, and never invent image URLs that are not listed.';
+        }
+
+        return '配图使用规则：如果某张候选图与正文某部分内容确实相关，就在该段落后插入 Markdown 图片，格式必须严格为「![该图备注](该图URL)」，URL 原样复制，不要改动；每个大章节最多插一张，同一张图不要重复使用。如果没有合适的图片，就不要插入任何图片，也绝对不要编造列表之外的图片地址。';
+    }
+
+    private function finalPromptInstruction(bool $isEnglish): string
+    {
+        if ($isEnglish) {
             return 'Please output only the final article body in Markdown. Do not repeat the prompt or output placeholders.';
         }
 
         return '请直接输出最终文章正文（Markdown），不要重复提示词、不要输出占位符。';
     }
 
-    private function knowledgeAttributionInstruction(string $prompt, string $knowledgeContext, bool $includeEvidenceIds): string
+    private function knowledgeAttributionInstruction(bool $isEnglish): string
     {
-        if (trim($knowledgeContext) === '') {
-            return '';
+        if ($isEnglish) {
+            return 'Citation marker constraint: the final article must not contain internal evidence IDs, citation placeholders, or numbered citation markers, including [K1], [K2][K3], 【K1】, （K1）, or equivalent forms. When attribution is needed, use natural phrases such as “the materials show,” “the client confirmed,” or “according to the store materials,” without K-number labels. If the evidence is insufficient, use cautious wording and do not invent sources or conclusions.';
         }
 
-        if ($includeEvidenceIds) {
-            if ($this->isLikelyEnglishPrompt($prompt)) {
-                return 'Knowledge citation rule: when using facts, data, or business judgments from the reference knowledge, cite the evidence ID such as [K1] in the relevant sentence. If the evidence is insufficient, use cautious wording and do not invent sources or conclusions.';
-            }
-
-            return '知识库引用要求：涉及事实、数据或业务判断时，优先依据参考知识中的 [K1] 等证据编号，并在相关句子后标注证据编号；证据不足时不要编造来源或结论。';
-        }
-
-        if ($this->isLikelyEnglishPrompt($prompt)) {
-            return 'Knowledge attribution rule: never output citation placeholders, including but not limited to [K1], [K2], [K3], 【K1】, or （K1）. When attribution is needed, write natural phrases such as “the materials show,” “the client confirmed,” or “according to the store materials,” without numbered citations. If the evidence is insufficient, use cautious wording and do not invent sources or conclusions.';
-        }
-
-        return '知识库依据表达要求：禁止输出任何引用占位符，包括但不限于 [K1]、[K2]、[K3]、【K1】、（K1）等。文章中如需表达依据，直接写“资料显示”“客户确认”“根据门店资料”，不要添加编号引用。证据不足时不要编造来源或结论。';
+        return '正文引用标注约束：最终文章中不得出现任何内部证据编号、引用占位符或编号引用标记，包括 [K1]、[K2][K3]、【K1】、（K1）及同类形式。文章中如需表达依据，直接写“资料显示”“客户确认”“根据门店资料”，不要添加 K 编号。证据不足时不要编造来源或结论。';
     }
 
     private function isLikelyEnglishPrompt(string $prompt): bool
@@ -197,5 +236,11 @@ final class ArticleContentPromptRenderer
         preg_match_all('/[A-Za-z]/', $prompt, $latinMatches);
 
         return count($latinMatches[0] ?? []) > 20 && count($cjkMatches[0] ?? []) <= 3;
+    }
+
+    private function promptHasCitationMarkerConstraint(string $prompt): bool
+    {
+        return str_contains($prompt, '【正文引用标注约束】')
+            || str_contains($prompt, '[Citation Marker Constraint]');
     }
 }

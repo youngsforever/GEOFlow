@@ -1,8 +1,8 @@
 {
     "id": "geoflow-template-16-newsletter-letter",
-    "name": "GEOFlow 16 Newsletter Letter",
+    "name": "GEOFlow 模板 16 · 通讯书信",
     "version": "1.0.0",
-    "description": "A newsletter-style variant with authorial warmth, simple modules, and letter-like spacing. Preserves GEOFlow frontend data contracts and derives from the NetEase News Inspired base theme.",
+    "description": "Newsletter 书信风格，带有作者温度、模块简单、间距如书信。",
     "templates": [
         "layout",
         "home",
@@ -26,6 +26,30 @@
         "/",
         "/category/{slug}",
         "/article/{slug}",
-        "/archive"
-    ]
+        "/about"
+    ],
+    "topic": {
+        "contract": 1,
+        "layouts": [
+            {
+                "id": "default",
+                "name": "标准聚合",
+                "view": "site.topics.templates.default"
+            },
+            {
+                "id": "guide",
+                "name": "阅读指南",
+                "view": "site.topics.templates.guide"
+            },
+            {
+                "id": "roundup",
+                "name": "资讯盘点",
+                "view": "site.topics.templates.roundup"
+            }
+        ],
+        "homepage_module": {
+            "view": "site.partials.topic-home",
+            "enabled": true
+        }
+    }
 }

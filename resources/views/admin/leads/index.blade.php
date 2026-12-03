@@ -17,10 +17,12 @@
                     <i data-lucide="arrow-left" class="mr-2 h-4 w-4"></i>
                     {{ __('admin.growth_center.back') }}
                 </a>
-                <a href="{{ route('admin.leads.export', request()->query()) }}" class="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-100">
-                    <i data-lucide="download" class="mr-2 h-4 w-4"></i>
-                    {{ __('admin.leads.export_button') }}
-                </a>
+                @if ($canExportLeads ?? true)
+                    <a href="{{ route('admin.leads.export', request()->query()) }}" class="inline-flex items-center rounded-md border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-100">
+                        <i data-lucide="download" class="mr-2 h-4 w-4"></i>
+                        {{ __('admin.leads.export_button') }}
+                    </a>
+                @endif
             </div>
         </div>
 
@@ -87,7 +89,7 @@
 
         <div class="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
             <div class="overflow-x-auto">
-                <table class="min-w-full divide-y divide-gray-200">
+                <table class="min-w-full divide-y divide-gray-200" data-sticky-actions>
                     <thead class="bg-gray-50">
                     <tr>
                         <th class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500">{{ __('admin.leads.column.submission') }}</th>

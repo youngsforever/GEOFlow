@@ -1,12 +1,12 @@
 {
   "id": "apple_support_clone",
-  "name": "Apple Support Inspired",
+  "name": "Apple 支持页风格",
   "version": "1.0.0",
   "mode": "clone",
   "framework": "laravel",
   "geoflow_contract": "site-theme-view-resolver",
   "created_at": "2026-05-30",
-  "description": "Apple.com and Apple Support inspired GEOFlow frontend theme. It keeps GEOFlow routes and article/category data contracts intact.",
+  "description": "参考 Apple 官网与 Apple Support 风格的 GEOFlow 前端主题，保留 GEOFlow 路由与文章、分类数据结构。",
   "source_reference_url": [
     "https://www.apple.com/",
     "https://support.apple.com/en-us/102655",
@@ -16,8 +16,7 @@
     "home",
     "article",
     "category",
-    "archive-index",
-    "archive-month"
+    "about"
   ],
   "compatible_modules": [
     "layout",
@@ -31,14 +30,13 @@
     "article.tags",
     "article.related_articles",
     "article.sticky_ad",
-    "archive.overview",
-    "archive.article_list"
+    "about.default_fallback"
   ],
   "preview_routes": [
     "/",
     "/category/{slug}",
     "/article/{slug}",
-    "/archive"
+    "/about"
   ],
   "requires_admin_activation": true,
   "blade_templates": [
@@ -46,10 +44,37 @@
     "home.blade.php",
     "article.blade.php",
     "category.blade.php",
-    "archive-index.blade.php",
-    "archive-month.blade.php",
     "partials/article-card.blade.php"
   ],
   "fallback_templates": [],
-  "notes": "Preview requires selecting this theme in admin site settings or using static rendered review, because this Laravel app has no isolated theme preview route."
+  "notes": "Preview requires selecting this theme in admin site settings or using static rendered review, because this Laravel app has no isolated theme preview route.",
+  "requires": {
+    "views": [
+      "site.partials.friend-links"
+    ]
+  },
+    "topic": {
+        "contract": 1,
+        "layouts": [
+            {
+                "id": "default",
+                "name": "标准聚合",
+                "view": "site.topics.templates.default"
+            },
+            {
+                "id": "guide",
+                "name": "阅读指南",
+                "view": "site.topics.templates.guide"
+            },
+            {
+                "id": "roundup",
+                "name": "资讯盘点",
+                "view": "site.topics.templates.roundup"
+            }
+        ],
+        "homepage_module": {
+            "view": "site.partials.topic-home",
+            "enabled": true
+        }
+    }
 }

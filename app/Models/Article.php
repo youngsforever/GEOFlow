@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -15,6 +16,41 @@ class Article extends Model
 
     protected $table = 'articles';
 
+    protected $attributes = ['workflow_version' => 1];
+
+    protected static function booted(): void
+    {
+        static::creating(function (Article $article): void {
+            $article->publication_intent ??= $article->status === 'published'
+                ? 'none'
+                : ($article->task_id ? 'scheduled' : 'hold');
+        });
+    }
+
+    public function reviewContentHash(): string
+    {
+        return hash('sha256', json_encode($this->only([
+            'title', 'content', 'excerpt', 'keywords', 'meta_description',
+        ]), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+    }
+
+    public function scopeScheduledCandidates(Builder $query, Task $task): Builder
+    {
+        if ($task->isDraftOnly()) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query->where('task_id', $task->id)->where('status', 'draft')
+            ->where('publication_intent', 'scheduled')
+            ->whereIn('review_status', $task->need_review ? ['approved'] : ['approved', 'auto_approved', 'pending']);
+    }
+
+    /** SQL form for grouped task counts; aliases are internal constants. */
+    public static function scheduledCandidateSql(): string
+    {
+        return "articles.status = 'draft' AND articles.publication_intent = 'scheduled' AND EXISTS (SELECT 1 FROM tasks workflow_task WHERE workflow_task.id = articles.task_id AND (workflow_task.publish_scope IS NULL OR workflow_task.publish_scope != 'draft_only') AND (articles.review_status = 'approved' OR (articles.review_status IN ('pending','auto_approved') AND workflow_task.need_review = 0)))";
+    }
+
     protected $fillable = [
         'title',
         'slug',
@@ -23,17 +59,25 @@ class Article extends Model
         'category_id',
         'author_id',
         'task_id',
+        'project_id',
         'source_title_id',
         'original_keyword',
         'keywords',
         'meta_description',
         'status',
         'review_status',
+        'publication_intent',
+        'workflow_version',
         'view_count',
         'is_ai_generated',
         'is_hot',
         'is_featured',
         'published_at',
+        'ai_quality_required_at_creation',
+        'ai_quality_retrieval_mode_override',
+        'ai_quality_policy_version',
+        'ai_quality_policy_snapshot',
+        'generation_evidence_snapshot',
     ];
 
     protected function casts(): array
@@ -42,12 +86,18 @@ class Article extends Model
             'category_id' => 'integer',
             'author_id' => 'integer',
             'task_id' => 'integer',
+            'project_id' => 'integer',
             'source_title_id' => 'integer',
             'view_count' => 'integer',
+            'workflow_version' => 'integer',
             'is_ai_generated' => 'integer',
             'is_hot' => 'boolean',
             'is_featured' => 'boolean',
             'published_at' => 'datetime',
+            'ai_quality_required_at_creation' => 'boolean',
+            'ai_quality_policy_version' => 'integer',
+            'ai_quality_policy_snapshot' => 'array',
+            'generation_evidence_snapshot' => 'array',
         ];
     }
 
@@ -66,6 +116,11 @@ class Article extends Model
         return $this->belongsTo(Task::class, 'task_id');
     }
 
+    public function project(): BelongsTo
+    {
+        return $this->belongsTo(Project::class, 'project_id');
+    }
+
     public function sourceTitle(): BelongsTo
     {
         return $this->belongsTo(Title::class, 'source_title_id');
@@ -74,6 +129,16 @@ class Article extends Model
     public function articleImages(): HasMany
     {
         return $this->hasMany(ArticleImage::class, 'article_id');
+    }
+
+    public function slugHistories(): HasMany
+    {
+        return $this->hasMany(ArticleSlugHistory::class);
+    }
+
+    public function latestTopicReview(): HasOne
+    {
+        return $this->hasOne(ArticleReview::class)->latestOfMany();
     }
 
     public function reviews(): HasMany
@@ -86,9 +151,47 @@ class Article extends Model
         return $this->hasMany(ArticleRiskScan::class, 'article_id');
     }
 
+    public function latestPublicationHandoff(): HasOne
+    {
+        return $this->hasOne(DistributionLog::class)->where('event', 'publication.delivery_handoff')->latestOfMany();
+    }
+
     public function latestRiskScan(): HasOne
     {
         return $this->hasOne(ArticleRiskScan::class, 'article_id')->latestOfMany('scanned_at');
+    }
+
+    public function aiQualityChecks(): HasMany
+    {
+        return $this->hasMany(ArticleAiQualityCheck::class);
+    }
+
+    public function aiQualityKnowledgeBases(): BelongsToMany
+    {
+        return $this->belongsToMany(
+            KnowledgeBase::class,
+            'article_ai_quality_knowledge_bases'
+        )
+            ->withPivot(['sort_order'])
+            ->withTimestamps()
+            ->orderByPivot('sort_order')
+            ->orderBy('knowledge_bases.id');
+    }
+
+    public function latestAiQualityCheck(): HasOne
+    {
+        return $this->hasOne(ArticleAiQualityCheck::class)
+            ->ofMany(['id' => 'max'], static fn (Builder $query) => $query->where('gate_applied', true));
+    }
+
+    public function aiOptimizationRuns(): HasMany
+    {
+        return $this->hasMany(ArticleAiOptimizationRun::class);
+    }
+
+    public function latestAiOptimizationRun(): HasOne
+    {
+        return $this->hasOne(ArticleAiOptimizationRun::class)->latestOfMany();
     }
 
     public function taskRuns(): HasMany
@@ -99,6 +202,16 @@ class Article extends Model
     public function distributions(): HasMany
     {
         return $this->hasMany(ArticleDistribution::class, 'article_id');
+    }
+
+    public function hostedSiteAssignment(): HasOne
+    {
+        return $this->hasOne(HostedSiteArticleAssignment::class);
+    }
+
+    public function hostedSiteAllocationRequest(): HasOne
+    {
+        return $this->hasOne(HostedSiteAllocationRequest::class);
     }
 
     public function syncedRemoteDistributions(): HasMany
@@ -119,6 +232,11 @@ class Article extends Model
      * @param  Builder<Article>  $query
      * @return Builder<Article>
      */
+    public function citySubsiteArticles(): HasMany
+    {
+        return $this->hasMany(CitySubsiteArticle::class, 'article_id');
+    }
+
     public function scopePublished(Builder $query): Builder
     {
         return $query->where('status', 'published')->whereNull('deleted_at');

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Exceptions\ApiException;
 use App\Exceptions\DistributionChannelDeletionBlocked;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\DeleteDistributionChannelRequest;
@@ -13,6 +14,13 @@ use App\Models\DistributionChannel;
 use App\Models\DistributionChannelSecret;
 use App\Models\DistributionLog;
 use App\Models\LeadForm;
+use App\Models\ManualPublication;
+use App\Models\ManualPublicationAccount;
+use App\Models\Task;
+use App\Services\BrowserOperations\ManualPublicationBrowserService;
+use App\Services\GeoFlow\ArticleCitationMarkerCleaner;
+use App\Services\GeoFlow\Distribution\PlatformWeb\PlatformCatalog;
+use App\Services\GeoFlow\Distribution\PlatformWeb\PlatformWebWorkOrderGuard;
 use App\Services\GeoFlow\DistributionChannelDeletionConfirmation;
 use App\Services\GeoFlow\DistributionChannelDeletionService;
 use App\Services\GeoFlow\DistributionChannelOperationLeaseService;
@@ -20,6 +28,7 @@ use App\Services\GeoFlow\DistributionOrchestrator;
 use App\Services\GeoFlow\DistributionPublisherManager;
 use App\Services\GeoFlow\DistributionTargetSitePackageBuilder;
 use App\Services\GeoFlow\FrontendExperienceInspector;
+use App\Services\HostedSites\HostedSiteArticleFingerprintService;
 use App\Support\AdminWeb;
 use App\Support\GeoFlow\ApiKeyCrypto;
 use App\Support\Site\ArticleTextAdPicker;
@@ -49,6 +58,8 @@ class DistributionController extends Controller
         private readonly FrontendExperienceInspector $frontendExperienceInspector,
         private readonly DistributionChannelDeletionService $channelDeletionService,
         private readonly DistributionChannelOperationLeaseService $channelOperationLeaseService,
+        private readonly HostedSiteArticleFingerprintService $hostedFingerprints,
+        private readonly ArticleCitationMarkerCleaner $articleCitationMarkerCleaner,
     ) {}
 
     public function index(Request $request): View
@@ -57,7 +68,7 @@ class DistributionController extends Controller
             ->with('activeSecret')
             ->withCount([
                 'articleDistributions as pending_count' => fn ($query) => $query->whereIn('status', ['queued', 'sending']),
-                'articleDistributions as failed_count' => fn ($query) => $query->where('status', 'failed'),
+                'articleDistributions as failed_count' => fn ($query) => $query->whereIn('status', ['failed', 'outcome_unknown']),
             ])
             ->orderByDesc('id')
             ->get();
@@ -66,7 +77,7 @@ class DistributionController extends Controller
             'total' => DistributionChannel::query()->count(),
             'active' => DistributionChannel::query()->where('status', 'active')->count(),
             'pending' => ArticleDistribution::query()->whereIn('status', ['queued', 'sending'])->count(),
-            'failed' => ArticleDistribution::query()->where('status', 'failed')->count(),
+            'failed' => ArticleDistribution::query()->whereIn('status', ['failed', 'outcome_unknown'])->count(),
         ];
 
         $defaultSiteFormStats = Schema::hasTable('lead_forms')
@@ -121,6 +132,7 @@ class DistributionController extends Controller
             'activeMenu' => 'distribution',
             'adminSiteName' => AdminWeb::siteName(),
             'availableThemes' => $this->siteThemeCatalog->all(),
+            'platformAccounts' => ManualPublicationAccount::query()->with('persona')->where('is_active', true)->whereHas('persona', fn ($q) => $q->where('is_active', true))->whereIn('platform', array_keys(PlatformCatalog::all()))->get(),
         ]);
     }
 
@@ -160,6 +172,10 @@ class DistributionController extends Controller
                 ->with('message', __('admin.distribution.message.created'));
         }
 
+        if ($channel->isPlatformWeb()) {
+            return redirect()->route('admin.distribution.edit', ['channelId' => $channel->id])->with('message', __('admin.distribution.message.created'));
+        }
+
         $secret = $this->createChannelSecret($channel);
 
         return redirect()
@@ -181,6 +197,9 @@ class DistributionController extends Controller
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
         }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
+        }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
         }
@@ -192,6 +211,7 @@ class DistributionController extends Controller
             'channel' => $channel,
             'remoteSiteSettings' => $channel->resolvedSiteSettings(),
             'availableThemes' => $this->siteThemeCatalog->all(),
+            'platformAccounts' => ManualPublicationAccount::query()->with('persona')->where('is_active', true)->whereHas('persona', fn ($q) => $q->where('is_active', true))->whereIn('platform', array_keys(PlatformCatalog::all()))->get(),
             'articleDetailTextAds' => ArticleTextAdPicker::all(false),
             'articleTextAdPolicy' => $channel->resolvedArticleTextAdPolicy(),
             'frontendExperienceMode' => $channel->frontendExperienceMode(),
@@ -206,12 +226,15 @@ class DistributionController extends Controller
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
         }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
+        }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
         }
 
+        $request->merge(['channel_type' => $channel->channelType()]);
         $payload = $this->validateChannel($request);
-        $payload['channel_type'] = $channel->channelType();
         try {
             $channel = DB::transaction(function () use ($channelId, $payload): ?DistributionChannel {
                 $lockedChannel = DistributionChannel::query()
@@ -223,6 +246,11 @@ class DistributionController extends Controller
                 }
                 if ((string) $lockedChannel->status === DistributionChannel::STATUS_DELETING) {
                     throw new DistributionChannelDeletionBlocked('operation_blocked');
+                }
+                $this->channelOperationLeaseService->assertNoActiveLease($lockedChannel);
+                if ($lockedChannel->isPlatformWeb() && $lockedChannel->articleDistributions()->exists()
+                    && ($payload['platform'] ?? '') !== $lockedChannel->resolvedPlatformWebConfig()['platform']) {
+                    throw ValidationException::withMessages(['platform' => '该渠道已有分发记录。变更平台请新建渠道。']);
                 }
 
                 if (($payload['channel_type'] ?? 'geoflow_agent') === 'generic_http_api') {
@@ -278,10 +306,8 @@ class DistributionController extends Controller
 
                 return $lockedChannel->fresh();
             });
-        } catch (DistributionChannelDeletionBlocked) {
-            return redirect()
-                ->route('admin.distribution.delete', ['channelId' => $channelId])
-                ->withErrors(__('admin.distribution.delete.operation_blocked'));
+        } catch (DistributionChannelDeletionBlocked $exception) {
+            return $this->channelMutationBlockedResponse($channelId, $exception);
         }
 
         if (! $channel) {
@@ -323,6 +349,9 @@ class DistributionController extends Controller
 
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
+        }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
         }
 
         $jobs = ArticleDistribution::query()
@@ -386,7 +415,13 @@ class DistributionController extends Controller
                 ->withErrors(['distribution' => __('admin.distribution.delete.blocked.migration_required')]);
         }
 
-        $this->channelDeletionService->prepare($channel);
+        try {
+            $this->channelDeletionService->prepare($channel);
+        } catch (DistributionChannelDeletionBlocked $exception) {
+            $messageKey = 'admin.distribution.delete.blocked.'.$exception->reason;
+
+            return back()->withErrors(trans()->has($messageKey) ? __($messageKey) : __('admin.distribution.delete.blocked.default'));
+        }
 
         return redirect()
             ->route('admin.distribution.delete', ['channelId' => $channelId])
@@ -452,7 +487,7 @@ class DistributionController extends Controller
             'status' => (string) $request->query('status', ''),
             'channel_id' => max(0, (int) $request->query('channel_id', 0)),
         ];
-        if (! in_array($filters['status'], ['queued', 'sending', 'synced', 'failed'], true)) {
+        if (! in_array($filters['status'], ['queued', 'sending', 'synced', 'failed', 'outcome_unknown'], true)) {
             $filters['status'] = '';
         }
 
@@ -494,6 +529,11 @@ class DistributionController extends Controller
 
     public function rotateSecret(int $channelId): RedirectResponse
     {
+        $candidate = DistributionChannel::query()->whereKey($channelId)->first();
+        if ($candidate && ($redirect = $this->hostedSiteRedirect($candidate))) {
+            return $redirect;
+        }
+
         try {
             $result = DB::transaction(function () use ($channelId): ?array {
                 $channel = DistributionChannel::query()
@@ -506,6 +546,7 @@ class DistributionController extends Controller
                 if ((string) $channel->status === DistributionChannel::STATUS_DELETING) {
                     throw new DistributionChannelDeletionBlocked('operation_blocked');
                 }
+                $this->channelOperationLeaseService->assertNoActiveLease($channel);
                 if (! $channel->isGeoFlowAgent()) {
                     throw ValidationException::withMessages([
                         'channel' => __('admin.distribution.message.secret_rotation_not_available'),
@@ -519,10 +560,8 @@ class DistributionController extends Controller
 
                 return [$channel, $this->createChannelSecret($channel)];
             });
-        } catch (DistributionChannelDeletionBlocked) {
-            return redirect()
-                ->route('admin.distribution.delete', ['channelId' => $channelId])
-                ->withErrors(__('admin.distribution.delete.operation_blocked'));
+        } catch (DistributionChannelDeletionBlocked $exception) {
+            return $this->channelMutationBlockedResponse($channelId, $exception);
         }
 
         if (! $result) {
@@ -548,6 +587,9 @@ class DistributionController extends Controller
             ->first();
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
+        }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
         }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
@@ -622,6 +664,9 @@ class DistributionController extends Controller
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
         }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
+        }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
         }
@@ -684,14 +729,36 @@ class DistributionController extends Controller
         ]);
     }
 
-    public function retry(int $distributionId): RedirectResponse
+    public function retry(Request $request, int $distributionId): RedirectResponse
     {
         $candidate = ArticleDistribution::query()
-            ->select(['id', 'distribution_channel_id'])
+            ->select(['id', 'article_id', 'distribution_channel_id'])
             ->whereKey($distributionId)
             ->first();
         if (! $candidate) {
             return back()->withErrors(__('admin.distribution.message.job_not_found'));
+        }
+
+        $publication = ManualPublication::query()->where('source_distribution_id', $distributionId)->first();
+        if ($publication && ($request->has('confirm_unpublished') || ! PlatformWebWorkOrderGuard::canRefresh($publication))) {
+            abort_unless($request->user('admin')?->isSuperAdmin(), 403);
+            $input = $request->validate([
+                'confirm_unpublished' => ['required', 'in:确认未发布'],
+                'publication_revision' => ['required', 'integer', 'min:1'],
+            ]);
+            try {
+                app(ManualPublicationBrowserService::class)->confirmUnpublishedRetry($request->user('admin'), (int) $publication->id, (int) $input['publication_revision']);
+            } catch (ApiException $exception) {
+                if ($exception->getHttpStatus() === 403) {
+                    abort(403);
+                }
+
+                return back()->withErrors($exception->getMessage());
+            } catch (DistributionChannelDeletionBlocked $exception) {
+                return back()->withErrors(__('admin.distribution.delete.'.$exception->reason));
+            }
+
+            return back()->with('message', '已确认未发布，原工单已生成新修订，可重新领取。');
         }
 
         $result = DB::transaction(function () use ($candidate): string {
@@ -699,13 +766,6 @@ class DistributionController extends Controller
                 ->whereKey((int) $candidate->distribution_channel_id)
                 ->lockForUpdate()
                 ->first();
-            $distribution = ArticleDistribution::query()
-                ->whereKey((int) $candidate->id)
-                ->lockForUpdate()
-                ->first();
-            if (! $distribution) {
-                return 'missing';
-            }
             if (! $channel) {
                 return 'unavailable';
             }
@@ -715,8 +775,35 @@ class DistributionController extends Controller
             if ((string) $channel->status !== DistributionChannel::STATUS_ACTIVE) {
                 return 'unavailable';
             }
+            $taskId = (int) Article::query()->whereKey((int) $candidate->article_id)->value('task_id');
+            $task = $taskId ? Task::query()->whereKey($taskId)->lockForUpdate()->first(['id']) : null;
+            $article = Article::query()
+                ->whereKey((int) $candidate->article_id)
+                ->lockForUpdate()
+                ->first(['id', 'task_id']);
+            if (! $article) {
+                return 'article_unavailable';
+            }
+            if ((int) $article->task_id !== $taskId || ($taskId && ! $task)) {
+                return 'article_unavailable';
+            }
+            $distribution = ArticleDistribution::query()
+                ->whereKey((int) $candidate->id)
+                ->where('article_id', (int) $article->id)
+                ->where('distribution_channel_id', (int) $channel->id)
+                ->lockForUpdate()
+                ->first();
+            if (! $distribution) {
+                return 'missing';
+            }
             if ((string) $distribution->status === 'sending') {
                 return 'sending';
+            }
+            if ((string) $distribution->status === 'outcome_unknown') {
+                return 'outcome_unknown';
+            }
+            if ((string) $distribution->status === 'awaiting_extension') {
+                return 'awaiting_extension';
             }
 
             $distribution->forceFill([
@@ -739,7 +826,7 @@ class DistributionController extends Controller
             return 'queued';
         });
 
-        if ($result === 'missing') {
+        if (in_array($result, ['missing', 'article_unavailable'], true)) {
             return back()->withErrors(__('admin.distribution.message.job_not_found'));
         }
         if ($result === 'deleting') {
@@ -749,6 +836,13 @@ class DistributionController extends Controller
         }
         if ($result === 'sending') {
             return back()->withErrors(__('admin.distribution.delete.sending_retry_blocked'));
+        }
+        if ($result === 'outcome_unknown') {
+            return back()->withErrors(__('admin.distribution.message.outcome_unknown_retry_blocked'));
+        }
+        if ($result === 'awaiting_extension') {
+            // 等待扩展回执的分发行不能重新入队（同平台严禁重发；回执会写回状态）。
+            return back()->withErrors('分发正在等待 Chrome 扩展回执，暂不能重新入队。');
         }
         if ($result !== 'queued') {
             return back()->withErrors(__('admin.distribution.delete.channel_unavailable_error'));
@@ -766,6 +860,12 @@ class DistributionController extends Controller
 
         if (! $distribution || ! $distribution->article || ! $distribution->channel) {
             return back()->withErrors(__('admin.distribution.message.job_not_found'));
+        }
+        if ($distribution->channel->isPlatformWeb()) {
+            return back()->withErrors('平台网页渠道的更新和删除请在目标平台人工完成。');
+        }
+        if ($redirect = $this->hostedSiteRedirect($distribution->channel)) {
+            return $redirect;
         }
         if ($redirect = $this->deletingChannelRedirect($distribution->channel)) {
             return $redirect;
@@ -791,6 +891,12 @@ class DistributionController extends Controller
         if (! $distribution || ! $distribution->article || ! $distribution->channel) {
             return back()->withErrors(__('admin.distribution.message.job_not_found'));
         }
+        if ($distribution->channel->isPlatformWeb()) {
+            return back()->withErrors('平台网页渠道的更新和删除请在目标平台人工完成。');
+        }
+        if ($redirect = $this->hostedSiteRedirect($distribution->channel)) {
+            return $redirect;
+        }
         if ($redirect = $this->deletingChannelRedirect($distribution->channel)) {
             return $redirect;
         }
@@ -803,15 +909,27 @@ class DistributionController extends Controller
             'meta_description' => ['nullable', 'string'],
         ]);
 
-        $distribution->article->forceFill([
-            'title' => (string) $payload['title'],
-            'excerpt' => filled($payload['excerpt'] ?? null) ? (string) $payload['excerpt'] : null,
-            'content' => (string) $payload['content'],
-            'keywords' => filled($payload['keywords'] ?? null) ? (string) $payload['keywords'] : null,
-            'meta_description' => filled($payload['meta_description'] ?? null) ? (string) $payload['meta_description'] : null,
-        ])->save();
-
         try {
+            DB::transaction(function () use ($distribution, $payload): void {
+                $article = Article::query()
+                    ->whereKey((int) $distribution->article_id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+                $payload = $article->is_ai_generated
+                    ? $this->articleCitationMarkerCleaner->cleanArticleFields($payload)
+                    : $payload;
+                if (trim((string) $payload['content']) === '') {
+                    throw ValidationException::withMessages(['content' => __('validation.required')]);
+                }
+                $article->forceFill([
+                    'title' => (string) $payload['title'],
+                    'excerpt' => filled($payload['excerpt'] ?? null) ? (string) $payload['excerpt'] : null,
+                    'content' => (string) $payload['content'],
+                    'keywords' => filled($payload['keywords'] ?? null) ? (string) $payload['keywords'] : null,
+                    'meta_description' => filled($payload['meta_description'] ?? null) ? (string) $payload['meta_description'] : null,
+                ])->save();
+                $this->hostedFingerprints->synchronizeLockedArticle($article);
+            }, 3);
             $distribution->refresh();
             $this->distributionOrchestrator->updateRemoteArticle($distribution);
         } catch (Throwable $e) {
@@ -842,6 +960,14 @@ class DistributionController extends Controller
 
             return back()->withErrors(__('admin.distribution.message.job_not_found'));
         }
+        if ($distribution->channel->isPlatformWeb()) {
+            $message = '平台网页渠道的更新和删除请在目标平台人工完成。';
+
+            return $request->expectsJson() ? response()->json(['ok' => false, 'message' => $message], 422) : back()->withErrors($message);
+        }
+        if ($redirect = $this->hostedSiteRedirect($distribution->channel)) {
+            return $redirect;
+        }
         if ((string) $distribution->channel->status === DistributionChannel::STATUS_DELETING) {
             $message = __('admin.distribution.delete.operation_blocked');
             if ($request->expectsJson()) {
@@ -854,7 +980,7 @@ class DistributionController extends Controller
         }
 
         try {
-            $this->distributionOrchestrator->deleteRemoteArticle($distribution);
+            $distribution = $this->distributionOrchestrator->deleteRemoteArticle($distribution);
         } catch (Throwable $e) {
             if ($request->expectsJson()) {
                 return response()->json([
@@ -866,7 +992,6 @@ class DistributionController extends Controller
             return back()->withErrors(__('admin.distribution.message.remote_article_delete_failed', ['message' => $e->getMessage()]));
         }
 
-        $distribution->refresh();
         if ($request->expectsJson()) {
             return response()->json([
                 'ok' => true,
@@ -890,6 +1015,9 @@ class DistributionController extends Controller
         $channel = DistributionChannel::query()->whereKey($channelId)->first();
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
+        }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
         }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
@@ -928,6 +1056,9 @@ class DistributionController extends Controller
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
         }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
+        }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
         }
@@ -959,6 +1090,9 @@ class DistributionController extends Controller
             ->first();
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
+        }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
         }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
@@ -1003,6 +1137,9 @@ class DistributionController extends Controller
             ->first();
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
+        }
+        if ($redirect = $this->hostedSiteRedirect($channel)) {
+            return $redirect;
         }
         if ($redirect = $this->deletingChannelRedirect($channel)) {
             return $redirect;
@@ -1160,6 +1297,12 @@ class DistributionController extends Controller
             function (DistributionChannel $lockedChannel): array {
                 try {
                     $result = $this->publisherManager->forChannel($lockedChannel)->syncSiteSettings($lockedChannel);
+                    if (isset($result['article_permalink_revision'])) {
+                        $capabilities = $lockedChannel->frontendCapabilitiesCache();
+                        $capabilities['current_article_permalink_revision'] = (int) $result['article_permalink_revision'];
+                        $capabilities['current_article_permalink_pattern'] = (string) ($result['article_permalink_pattern'] ?? '');
+                        $lockedChannel->fillFrontendCapabilitiesCache($capabilities)->save();
+                    }
                     $this->distributionOrchestrator->log(
                         'info',
                         '目标站点设置已同步',
@@ -1244,13 +1387,17 @@ class DistributionController extends Controller
     {
         $payload = $request->validate([
             'name' => ['required', 'string', 'max:120'],
-            'domain' => ['required', 'string', 'max:255'],
-            'endpoint_url' => ['required', 'string', 'max:500'],
-            'channel_type' => ['nullable', 'string', 'in:geoflow_agent,wordpress_rest,generic_http_api'],
+            'domain' => ['required_unless:channel_type,platform_web', 'nullable', 'string', 'max:255'],
+            'endpoint_url' => ['required_unless:channel_type,platform_web', 'nullable', 'string', 'max:500'],
+            'channel_type' => ['nullable', 'string', 'in:geoflow_agent,wordpress_rest,generic_http_api,platform_web'],
             'front_mode' => ['nullable', 'string', 'in:static,rewrite'],
             'template_key' => ['nullable', 'string', 'max:120'],
             'status' => ['required', 'string', 'in:active,paused'],
             'description' => ['nullable', 'string', 'max:1000'],
+            'platform' => ['nullable', 'in:toutiao,sohu,netease'],
+            'manual_publication_account_id' => ['nullable', 'integer'],
+            'editor_url' => ['nullable', 'string', 'max:500'],
+            'append_source_link' => ['nullable', 'boolean'],
             'wordpress_username' => ['nullable', 'string', 'max:120'],
             'wordpress_application_password' => ['nullable', 'string', 'max:255'],
             'wordpress_post_status' => ['nullable', 'string', 'in:publish,draft,pending,private'],
@@ -1312,17 +1459,36 @@ class DistributionController extends Controller
             'article_text_ad_policy.content_bottom.custom_modules' => ['nullable', 'array'],
         ]);
 
-        $payload['endpoint_url'] = $this->normalizeEndpointUrl((string) $payload['endpoint_url']);
+        $payload['endpoint_url'] = $this->normalizeEndpointUrl((string) ($payload['endpoint_url'] ?? ''));
         $payload['channel_type'] = (string) ($payload['channel_type'] ?? 'geoflow_agent');
         $payload['front_mode'] = (string) ($payload['front_mode'] ?? 'static');
         $payload['frontend_experience_mode'] = DistributionChannel::normalizeFrontendExperienceMode($payload['frontend_experience_mode'] ?? null);
         $payload['homepage_style_payload'] = $this->decodeOptionalFrontendJson($payload['homepage_style_json'] ?? null, 'homepage_style_json');
         $payload['homepage_modules_payload'] = $this->decodeOptionalFrontendJson($payload['homepage_modules_json'] ?? null, 'homepage_modules_json');
         $payload['home_carousel_slides_payload'] = $this->decodeOptionalFrontendJson($payload['home_carousel_slides_json'] ?? null, 'home_carousel_slides_json');
-        if (! $this->isValidHttpEndpoint((string) $payload['endpoint_url'])) {
+        if ($payload['channel_type'] !== 'platform_web' && ! $this->isValidHttpEndpoint((string) $payload['endpoint_url'])) {
             throw ValidationException::withMessages([
                 'endpoint_url' => __('admin.distribution.validation.endpoint_url'),
             ]);
+        }
+        if ($payload['channel_type'] === 'platform_web') {
+            $platform = (string) ($payload['platform'] ?? '');
+            $account = ManualPublicationAccount::query()->with('persona')->find((int) ($payload['manual_publication_account_id'] ?? 0));
+            if (! PlatformCatalog::isSupported($platform) || ! $account || ! $account->is_active
+                || ! $account->persona?->is_active || $account->platform !== $platform) {
+                throw ValidationException::withMessages(['manual_publication_account_id' => '请选择同平台的有效账号及启用的人设。']);
+            }
+            $actor = $request->user('admin');
+            if (! $actor?->isSuperAdmin() || $actor->status !== 'active') {
+                abort(403);
+            }
+            $editorUrl = trim((string) ($payload['editor_url'] ?? ''));
+            if ($editorUrl !== '' && ! PlatformCatalog::acceptsEditorUrl($platform, $editorUrl)) {
+                throw ValidationException::withMessages(['editor_url' => '编辑器地址必须为对应平台的 HTTPS 编辑页面。']);
+            }
+            $payload['editor_url'] = PlatformCatalog::editorUrl($platform, $editorUrl);
+            $payload['endpoint_url'] = PlatformCatalog::origin($platform);
+            $payload['domain'] = (string) parse_url($payload['endpoint_url'], PHP_URL_HOST);
         }
         if ($payload['channel_type'] === 'wordpress_rest') {
             if (! filled($payload['wordpress_username'] ?? null)) {
@@ -1679,6 +1845,14 @@ class DistributionController extends Controller
             $payload['frontend_experience_mode'] ?? $channel?->frontendExperienceMode()
         );
 
+        if ($channelType === 'platform_web') {
+            return [
+                'platform' => $payload['platform'],
+                'manual_publication_account_id' => (int) $payload['manual_publication_account_id'],
+                'editor_url' => $payload['editor_url'],
+                'append_source_link' => (bool) ($payload['append_source_link'] ?? false),
+            ];
+        }
         if ($channelType === 'generic_http_api') {
             $defaults = $channel?->resolvedGenericHttpConfig() ?? (new DistributionChannel)->resolvedGenericHttpConfig();
 
@@ -1899,19 +2073,29 @@ class DistributionController extends Controller
 
     private function setStatus(int $channelId, string $status, string $message): RedirectResponse
     {
-        $channel = DB::transaction(function () use ($channelId, $status): ?DistributionChannel {
-            $channel = DistributionChannel::query()
-                ->whereKey($channelId)
-                ->lockForUpdate()
-                ->first();
-            if (! $channel || (string) $channel->status === DistributionChannel::STATUS_DELETING) {
+        $candidate = DistributionChannel::query()->whereKey($channelId)->first();
+        if ($candidate && ($redirect = $this->hostedSiteRedirect($candidate))) {
+            return $redirect;
+        }
+
+        try {
+            $channel = DB::transaction(function () use ($channelId, $status): ?DistributionChannel {
+                $channel = DistributionChannel::query()
+                    ->whereKey($channelId)
+                    ->lockForUpdate()
+                    ->first();
+                if (! $channel || (string) $channel->status === DistributionChannel::STATUS_DELETING) {
+                    return $channel;
+                }
+                $this->channelOperationLeaseService->assertNoActiveLease($channel);
+
+                $channel->forceFill(['status' => $status])->save();
+
                 return $channel;
-            }
-
-            $channel->forceFill(['status' => $status])->save();
-
-            return $channel;
-        });
+            });
+        } catch (DistributionChannelDeletionBlocked $exception) {
+            return $this->channelMutationBlockedResponse($channelId, $exception);
+        }
         if (! $channel) {
             return redirect()->route('admin.distribution.index')->withErrors(__('admin.distribution.message.not_found'));
         }
@@ -1933,5 +2117,27 @@ class DistributionController extends Controller
         return redirect()
             ->route('admin.distribution.delete', ['channelId' => (int) $channel->id])
             ->withErrors(__('admin.distribution.delete.operation_blocked'));
+    }
+
+    private function channelMutationBlockedResponse(int $channelId, DistributionChannelDeletionBlocked $exception): RedirectResponse
+    {
+        if ($exception->reason === 'operation_in_progress') {
+            return redirect()
+                ->route('admin.distribution.show', ['channelId' => $channelId])
+                ->withErrors(__('admin.distribution.message.operation_in_progress'));
+        }
+
+        return redirect()
+            ->route('admin.distribution.delete', ['channelId' => $channelId])
+            ->withErrors(__('admin.distribution.delete.operation_blocked'));
+    }
+
+    private function hostedSiteRedirect(DistributionChannel $channel): ?RedirectResponse
+    {
+        if (! $channel->isHostedSite()) {
+            return null;
+        }
+
+        return redirect()->route('admin.distribution.hosted-sites.show', $channel);
     }
 }

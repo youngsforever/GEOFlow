@@ -1,24 +1,91 @@
 @extends('admin.layouts.app')
 
 @section('content')
-    <div class="px-4 sm:px-0">
-        <div class="flex items-center justify-between mb-8">
-            <div class="flex items-center space-x-4">
-                <a href="{{ route('admin.ai.configurator') }}" class="text-gray-400 hover:text-gray-600">
-                    <i data-lucide="arrow-left" class="w-5 h-5"></i>
-                </a>
-                <div>
-                    <h1 class="text-2xl font-bold text-gray-900">{{ __('admin.ai_models.page_title') }}</h1>
-                    <p class="mt-1 text-sm text-gray-600">{{ __('admin.ai_models.page_subtitle') }}</p>
-                </div>
+    <div
+        class="px-4 sm:px-0"
+        data-ai-models-index
+        data-test-initialization-error="{{ __('admin.ai_models.test_dialog.initialization_error') }}"
+        data-client-timeout-ms="100000"
+    >
+        <div class="mb-8 flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0">
+                <h1 class="break-words text-2xl font-bold text-gray-900 text-balance">{{ __('admin.ai_models.page_title') }}</h1>
+                <p class="mt-1 text-pretty text-sm leading-6 text-gray-600">{{ __('admin.ai_models.page_subtitle') }}</p>
             </div>
-            <button type="button" onclick="showCreateModelModal()" class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700">
+            <a href="{{ route('admin.ai-models.create') }}" class="inline-flex min-h-10 items-center rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition-[background-color,transform] duration-150 hover:bg-blue-700 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2">
                 <i data-lucide="plus" class="w-4 h-4 mr-2"></i>
                 {{ __('admin.ai_models.create') }}
-            </button>
+            </a>
         </div>
 
-        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
+        <section class="mb-6 overflow-hidden rounded-lg bg-white shadow" aria-labelledby="personal-ai-defaults-title">
+            <div class="border-b border-gray-200 px-5 py-4 sm:px-6">
+                <h2 id="personal-ai-defaults-title" class="text-lg font-medium text-gray-900">{{ __('admin.ai_models.personal_defaults_title') }}</h2>
+                <p class="mt-1 text-sm leading-6 text-gray-600">{{ __('admin.ai_models.personal_defaults_desc') }}</p>
+            </div>
+            <form method="POST" action="{{ route('admin.ai-models.personal-defaults') }}" class="grid gap-4 px-5 py-5 sm:px-6 lg:grid-cols-2" data-personal-ai-defaults-form>
+                @csrf
+                <div>
+                    <label for="personal_default_chat_model_id" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.personal_default_chat') }}</label>
+                    <select id="personal_default_chat_model_id" name="default_chat_model_id" class="mt-1 block min-h-10 w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm">
+                        <option value="0">{{ __('admin.ai_models.personal_default_auto') }}</option>
+                        @foreach (collect($personalDefaultModelOptions)->where('model_type', 'chat') as $option)
+                            <option value="{{ $option['id'] }}" @selected($personalDefaultChatModelId === $option['id'])>
+                                {{ $option['name'] }}{{ $option['version'] !== '' ? ' · '.$option['version'] : '' }} · {{ __('admin.ai_models.source_'.$option['source']) }}
+                            </option>
+                        @endforeach
+                    </select>
+                </div>
+                <div>
+                    <label for="personal_default_embedding_model_id" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.personal_default_embedding') }}</label>
+                    <select id="personal_default_embedding_model_id" name="default_embedding_model_id" class="mt-1 block min-h-10 w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm">
+                        <option value="0">{{ __('admin.ai_models.personal_default_auto') }}</option>
+                        @foreach (collect($personalDefaultModelOptions)->where('model_type', 'embedding') as $option)
+                            <option value="{{ $option['id'] }}" @selected($personalDefaultEmbeddingModelId === $option['id'])>
+                                {{ $option['name'] }}{{ $option['version'] !== '' ? ' · '.$option['version'] : '' }} · {{ __('admin.ai_models.source_'.$option['source']) }}
+                            </option>
+                        @endforeach
+                    </select>
+                </div>
+                <div class="flex justify-start lg:col-span-2 lg:justify-end">
+                    <button type="submit" class="inline-flex min-h-10 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-sm font-semibold text-white transition-[background-color,transform] duration-150 [@media(hover:hover)]:hover:bg-slate-900 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 focus-visible:ring-offset-2">
+                        {{ __('admin.ai_models.save_personal_defaults') }}
+                    </button>
+                </div>
+            </form>
+        </section>
+
+        @if (! $actorIsSuperAdmin)
+            <section class="mb-6 rounded-lg bg-white px-5 py-5 shadow sm:px-6" aria-labelledby="ai-access-preview-title">
+                <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                    <div class="min-w-0">
+                        <h2 id="ai-access-preview-title" class="text-base font-semibold text-gray-900">{{ __('admin.ai_models.preview_title') }}</h2>
+                        <p class="mt-1 text-sm leading-6 text-gray-600">
+                            {{ $accessPreview['mode'] === 'shared' ? __('admin.ai_models.preview_mode_shared') : __('admin.ai_models.preview_mode_independent') }}
+                        </p>
+                        @if ($accessPreview['mode'] === 'shared')
+                            <p class="mt-1 break-words text-sm leading-6 {{ $accessPreview['provider_available'] ? 'text-gray-600' : 'text-amber-700' }}">
+                                {{ $accessPreview['provider_available']
+                                    ? __('admin.ai_models.preview_provider_available', ['provider' => $accessPreview['provider_name']])
+                                    : __('admin.ai_models.preview_provider_inactive') }}
+                            </p>
+                        @endif
+                    </div>
+                    <div class="shrink-0 rounded-lg bg-blue-50 px-3 py-2 text-sm font-medium leading-6 text-blue-800">
+                        {{ __('admin.ai_models.preview_personal_first') }}
+                    </div>
+                </div>
+                @if ($accessPreview['needs_repair'])
+                    <div class="mt-4 flex gap-3 rounded-lg bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-800" role="status">
+                        <i data-lucide="triangle-alert" class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true"></i>
+                        <p>{{ __('admin.ai_models.preview_no_available_models') }}</p>
+                    </div>
+                @endif
+            </section>
+        @endif
+
+        @if ($showSystemConfiguration)
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6" data-system-ai-configuration>
             <div class="bg-white shadow rounded-lg">
                 <div class="px-6 py-4 border-b border-gray-200">
                     <h3 class="text-lg font-medium text-gray-900">{{ __('admin.ai_models.vector_title') }}</h3>
@@ -106,23 +173,24 @@
                 </div>
             </div>
         </div>
+        @endif
 
         <div class="bg-white shadow rounded-lg">
             <div class="px-6 py-4 border-b border-gray-200">
-                <h3 class="text-lg font-medium text-gray-900">{{ __('admin.ai_models.list_title') }}</h3>
+                <h3 class="text-lg font-medium text-gray-900">{{ __('admin.ai_models.section_my_models') }}</h3>
                 <p class="mt-1 text-sm text-gray-600">{{ __('admin.ai_models.list_desc') }}</p>
             </div>
 
-            <div class="overflow-x-auto">
-                <table class="min-w-full divide-y divide-gray-200">
+            <div class="max-w-full overflow-x-auto overscroll-x-contain" data-personal-ai-model-table-scroll tabindex="0" aria-label="{{ __('admin.ai_models.section_my_models') }}">
+                <table class="w-full min-w-[920px] divide-y divide-gray-200" data-sticky-actions>
                     <thead class="bg-gray-50">
                     <tr>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.info') }}</th>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.version') }}</th>
+                        <th class="w-[28%] min-w-64 px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.info') }}</th>
+                        <th class="min-w-32 px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.version') }}</th>
                         <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.usage') }}</th>
                         <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.limit') }}</th>
                         <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.status') }}</th>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.actions') }}</th>
+                        <th class="min-w-60 px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">{{ __('admin.ai_models.column.actions') }}</th>
                     </tr>
                     </thead>
                     <tbody class="bg-white divide-y divide-gray-200">
@@ -131,18 +199,18 @@
                             <td colspan="6" class="px-6 py-4 text-center text-gray-500">
                                 <i data-lucide="cpu" class="w-8 h-8 mx-auto mb-2 text-gray-400"></i>
                                 <p>{{ __('admin.ai_models.empty') }}</p>
-                                <button type="button" onclick="showCreateModelModal()" class="mt-2 text-blue-600 hover:text-blue-800">
+                                <a href="{{ route('admin.ai-models.create') }}" class="mt-2 inline-flex min-h-10 items-center rounded-lg px-3 text-blue-600 transition-[color,background-color,transform] duration-150 hover:bg-blue-50 hover:text-blue-800 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
                                     {{ __('admin.ai_models.add_first') }}
-                                </button>
+                                </a>
                             </td>
                         </tr>
                     @else
                         @foreach ($models as $model)
                             <tr>
-                                <td class="px-6 py-4">
+                                <td class="min-w-64 max-w-sm px-6 py-4 align-top">
                                     <div>
                                         <div class="flex items-center gap-2">
-                                            <div class="text-sm font-medium text-gray-900">{{ $model['name'] }}</div>
+                                            <div class="break-all text-sm font-medium text-gray-900">{{ $model['name'] }}</div>
                                             <span class="inline-flex px-2 py-0.5 text-xs font-semibold rounded-full {{ $model['model_type'] === 'embedding' ? 'bg-amber-100 text-amber-800' : 'bg-sky-100 text-sky-800' }}">
                                                 {{ $model['model_type'] === 'embedding' ? __('admin.ai_models.type_embedding_option') : __('admin.ai_models.chat') }}
                                             </span>
@@ -150,12 +218,12 @@
                                                 <span class="inline-flex px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-100 text-emerald-800">{{ __('admin.ai_models.embedding_default') }}</span>
                                             @endif
                                         </div>
-                                        <div class="text-sm text-gray-500">{{ $model['model_id'] }}</div>
-                                        <div class="text-xs text-gray-400">{{ __('admin.ai_models.api_key_mask') }}: {{ $model['masked_api_key'] }}</div>
+                                        <div class="break-all text-sm text-gray-500">{{ $model['model_id'] }}</div>
+                                        <div class="text-xs text-gray-400">{{ __('admin.ai_models.api_key_mask') }}: {{ $model['api_key_configured'] ? __('admin.ai_models.api_key_configured') : __('admin.ai_models.api_key_not_configured') }}</div>
                                         <div class="text-xs text-gray-400">{{ __('admin.ai_models.failover_priority_label', ['priority' => (int) $model['failover_priority']]) }}</div>
                                     </div>
                                 </td>
-                                <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
+                                <td class="min-w-32 break-all px-6 py-4 align-top text-sm text-gray-900">
                                     {{ $model['version'] !== '' ? $model['version'] : '-' }}
                                 </td>
                                 <td class="px-6 py-4 whitespace-nowrap">
@@ -171,6 +239,30 @@
                                         <div class="text-xs text-gray-500">{{ __('admin.ai_models.limit_today') }}</div>
                                     @else
                                         <span class="text-green-600">{{ __('admin.ai_models.limit_unlimited') }}</span>
+                                    @endif
+                                    @if ($model['model_type'] === 'chat')
+                                        <details class="mt-2 max-w-xs whitespace-normal text-xs text-slate-600" data-workspace-readiness>
+                                            <summary class="gf-disclosure cursor-pointer font-medium text-slate-700">
+                                                {{ __('admin.ai_models.readiness_title') }}
+                                                @if ($model['workspace_readiness_status'] !== '')
+                                                    · {{ __('admin.ai_models.readiness_status.'.$model['workspace_readiness_status']) }}
+                                                @endif
+                                            </summary>
+                                            <div class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1">
+                                                @forelse (collect($model['workspace_readiness_profile'])->only(['configuration', 'authentication', 'plain_text', 'streaming', 'structured_output', 'tool_schema', 'tool_roundtrip', 'cancellation', 'performance']) as $check => $result)
+                                                    <span>{{ __('admin.ai_models.readiness_checks.'.$check) }}</span>
+                                                    <span class="text-right font-medium">{{ __('admin.ai_models.readiness_status.'.(is_array($result) ? ($result['status'] ?? 'unknown') : 'unknown')) }}</span>
+                                                @empty
+                                                    <span class="col-span-2 text-slate-400">{{ __('admin.ai_models.readiness_not_checked') }}</span>
+                                                @endforelse
+                                            </div>
+                                            @if ($model['workspace_readiness_expires_at'])
+                                                <p class="mt-2 text-slate-400">{{ __('admin.ai_models.readiness_valid_until', ['time' => $model['workspace_readiness_expires_at']]) }}</p>
+                                            @endif
+                                            @if ($model['workspace_readiness_failure_code'] !== '')
+                                                <p class="mt-1 text-red-600">{{ __('admin.ai_models.readiness_failure', ['code' => $model['workspace_readiness_failure_code']]) }}</p>
+                                            @endif
+                                        </details>
                                     @endif
                                 </td>
                                 <td class="px-6 py-4 whitespace-nowrap">
@@ -188,13 +280,38 @@
                                         </span>
                                     @endif
                                 </td>
-                                <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
-                                    <div class="flex items-center gap-3">
-                                        <button type="button" onclick="testModelConnection({{ (int) $model['id'] }}, this)" class="text-emerald-600 hover:text-emerald-900">{{ __('admin.ai_models.test') }}</button>
-                                        <button type="button" onclick='editModel(@json($model, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP))' class="text-blue-600 hover:text-blue-900">{{ __('admin.ai_models.edit') }}</button>
-                                        <button type="button" onclick="deleteModel({{ (int) $model['id'] }}, @js($model['name']))" class="text-red-600 hover:text-red-900">{{ __('admin.ai_models.delete') }}</button>
+                                <td class="min-w-60 whitespace-nowrap px-6 py-4 align-top text-sm font-medium">
+                                    <div class="flex min-w-max items-center gap-3">
+                                        <button
+                                            type="button"
+                                            class="inline-flex min-h-10 items-center text-emerald-600 transition-[color,transform] duration-150 hover:text-emerald-900 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                                            data-ai-model-test-button
+                                            data-model-id="{{ (int) $model['id'] }}"
+                                            data-model-name="{{ $model['name'] }}"
+                                            data-provider-model-id="{{ $model['model_id'] }}"
+                                            data-model-type="{{ $model['model_type'] }}"
+                                            data-test-url="{{ route('admin.ai-models.test', ['modelId' => $model['id']]) }}"
+                                            data-edit-url="{{ route('admin.ai-models.edit', ['modelId' => $model['id']]) }}"
+                                            disabled
+                                            aria-disabled="true"
+                                        >{{ __('admin.ai_models.test') }}</button>
+                                        <a href="{{ route('admin.ai-models.edit', ['modelId' => $model['id']]) }}" class="inline-flex min-h-10 items-center text-blue-600 transition-[color,transform] duration-150 hover:text-blue-900 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2" data-ai-model-test-fallback="{{ (int) $model['id'] }}">{{ __('admin.ai_models.edit') }}</a>
+                                        <form
+                                            method="POST"
+                                            action="{{ route('admin.ai-models.delete', ['modelId' => $model['id']]) }}"
+                                            class="inline-flex"
+                                            data-admin-confirm-form
+                                            data-admin-confirm-tone="danger"
+                                            data-admin-confirm-title="{{ __('admin.ai_models.delete_dialog.title') }} “{{ $model['name'] }}”"
+                                            data-admin-confirm-message="{{ __('admin.ai_models.delete_dialog.impact') }}"
+                                            data-admin-confirm-guidance="{{ __('admin.action_dialog.generic_impact') }}"
+                                            data-admin-confirm-label="{{ __('admin.ai_models.delete_dialog.confirm') }}"
+                                        >
+                                            @csrf
+                                            <button type="submit" class="min-h-10 text-red-600 transition-[color,transform] duration-150 hover:text-red-900 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-2" data-admin-confirm-submit disabled aria-disabled="true">{{ __('admin.ai_models.delete') }}</button>
+                                        </form>
                                     </div>
-                                    <div id="model-test-result-{{ (int) $model['id'] }}" class="mt-2 text-xs whitespace-normal max-w-xs"></div>
+                                    <p class="mt-2 hidden max-w-xs whitespace-normal text-xs text-red-700" data-ai-model-test-status aria-live="polite"></p>
                                 </td>
                             </tr>
                         @endforeach
@@ -203,345 +320,191 @@
                 </table>
             </div>
         </div>
-    </div>
 
-    <div id="modelModal" class="fixed inset-0 bg-gray-600 bg-opacity-50 overflow-y-auto h-full w-full hidden z-50">
-        <div class="relative top-20 mx-auto p-5 border w-11/12 md:w-3/4 lg:w-1/2 shadow-lg rounded-md bg-white">
-            <div class="mt-3">
-                <div class="flex items-center justify-between mb-4">
-                    <h3 class="text-lg font-medium text-gray-900" id="modalTitle">{{ __('admin.ai_models.modal_create') }}</h3>
-                    <button type="button" onclick="closeModelModal()" class="text-gray-400 hover:text-gray-600">
-                        <i data-lucide="x" class="w-6 h-6"></i>
+        @if (! $actorIsSuperAdmin)
+            <section class="mt-6 overflow-hidden rounded-lg bg-white shadow" aria-labelledby="shared-ai-models-title">
+                <div class="border-b border-gray-200 px-5 py-4 sm:px-6">
+                    <h2 id="shared-ai-models-title" class="text-lg font-medium text-gray-900">{{ __('admin.ai_models.section_shared_models') }}</h2>
+                    <p class="mt-1 text-sm leading-6 text-gray-600">{{ __('admin.ai_models.shared_models_desc') }}</p>
+                </div>
+                <div class="divide-y divide-gray-200">
+                    @forelse ($sharedModels as $model)
+                        <div class="grid gap-3 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:px-6" data-shared-ai-model>
+                            <div class="min-w-0">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <h3 class="break-words text-sm font-semibold text-gray-900">{{ $model['name'] }}</h3>
+                                    <span class="inline-flex rounded-full px-2 py-0.5 text-xs font-semibold {{ $model['model_type'] === 'embedding' ? 'bg-amber-100 text-amber-800' : 'bg-sky-100 text-sky-800' }}">
+                                        {{ $model['model_type'] === 'embedding' ? __('admin.ai_models.type_embedding_option') : __('admin.ai_models.chat') }}
+                                    </span>
+                                </div>
+                                <p class="mt-1 break-words text-sm text-gray-500">{{ $model['version'] !== '' ? $model['version'] : __('admin.ai_models.version_unspecified') }}</p>
+                            </div>
+                            <span class="inline-flex w-fit rounded-full px-2 py-1 text-xs font-semibold {{ $model['is_available'] ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-700' }}">
+                                {{ $model['is_available'] ? __('admin.ai_models.status_available') : __('admin.ai_models.status_unavailable') }}
+                            </span>
+                        </div>
+                    @empty
+                        <p class="px-5 py-6 text-sm leading-6 text-gray-500 sm:px-6">{{ __('admin.ai_models.shared_models_empty') }}</p>
+                    @endforelse
+                </div>
+            </section>
+        @endif
+
+        @if ($actorIsSuperAdmin)
+            <section class="mt-6 overflow-hidden rounded-lg bg-white shadow" aria-labelledby="governance-ai-models-title">
+                <div class="border-b border-gray-200 px-5 py-4 sm:px-6">
+                    <h2 id="governance-ai-models-title" class="text-lg font-medium text-gray-900">{{ __('admin.ai_models.section_governance_models') }}</h2>
+                    <p class="mt-1 text-sm leading-6 text-gray-600">{{ __('admin.ai_models.governance_models_desc') }}</p>
+                </div>
+                <div class="divide-y divide-gray-200">
+                    @forelse ($governanceModels as $model)
+                        <div class="grid gap-3 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_minmax(10rem,auto)_auto] sm:items-center sm:px-6" data-governance-ai-model>
+                            <div class="min-w-0">
+                                <h3 class="break-words text-sm font-semibold text-gray-900">{{ $model['name'] }}</h3>
+                                <p class="mt-1 break-words text-sm text-gray-500">{{ $model['version'] !== '' ? $model['version'] : __('admin.ai_models.version_unspecified') }}</p>
+                            </div>
+                            <div class="min-w-0 text-sm text-gray-600">
+                                <p class="break-words font-medium text-gray-800">{{ $model['owner']['display_name'] }}</p>
+                                <p class="mt-0.5">{{ __('admin.ai_models.owner_status_label', ['status' => $model['owner']['status']]) }}</p>
+                            </div>
+                            <span class="inline-flex w-fit rounded-full px-2 py-1 text-xs font-semibold {{ $model['is_available'] ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-700' }}">
+                                {{ $model['is_available'] ? __('admin.ai_models.status_available') : __('admin.ai_models.status_unavailable') }}
+                            </span>
+                        </div>
+                    @empty
+                        <p class="px-5 py-6 text-sm leading-6 text-gray-500 sm:px-6">{{ __('admin.ai_models.governance_models_empty') }}</p>
+                    @endforelse
+                </div>
+                @if ($governancePaginator?->hasPages())
+                    <div class="border-t border-gray-200 px-5 py-4 sm:px-6">
+                        {{ $governancePaginator->withQueryString()->links() }}
+                    </div>
+                @endif
+            </section>
+        @endif
+
+        <dialog
+            class="fixed inset-0 m-auto w-[min(640px,calc(100vw-2rem))] max-w-none overflow-hidden overscroll-contain rounded-2xl border-0 bg-white p-0 text-left text-gray-900 shadow-[0_24px_72px_rgba(15,23,42,0.28)] backdrop:bg-[rgba(15,23,42,0.48)]"
+            data-ai-model-test-dialog
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ai-model-test-title"
+            aria-describedby="ai-model-test-summary"
+        >
+            <div class="flex max-h-[min(780px,calc(100dvh-2rem))] flex-col">
+                <header class="flex items-start gap-4 px-6 pb-5 pt-6 max-[520px]:px-5">
+                    <span class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700" data-ai-model-test-icon-wrap aria-hidden="true">
+                        <i data-lucide="activity" class="h-5 w-5" data-ai-model-test-icon></i>
+                    </span>
+                    <div class="min-w-0 flex-1">
+                        <p class="text-xs font-semibold uppercase tracking-[0.14em] text-gray-500">{{ __('admin.ai_models.test_dialog.eyebrow') }}</p>
+                        <h2 id="ai-model-test-title" class="mt-1 text-xl font-semibold leading-7 text-gray-900 text-balance" data-ai-model-test-title>{{ __('admin.ai_models.test_dialog.testing_title') }}</h2>
+                        <p id="ai-model-test-summary" class="sr-only" data-ai-model-test-announcement aria-live="polite" role="status"></p>
+                    </div>
+                    <button type="button" class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-gray-500 transition-[background-color,color,transform] duration-150 [@media(hover:hover)]:hover:bg-gray-100 [@media(hover:hover)]:hover:text-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 active:scale-[.96]" data-ai-model-test-close aria-label="{{ __('admin.ai_models.test_dialog.close') }}">
+                        <i data-lucide="x" class="h-5 w-5" aria-hidden="true"></i>
                     </button>
+                </header>
+
+                <div class="grid grid-cols-2 gap-px border-y border-gray-200 bg-gray-200 max-[520px]:grid-cols-1">
+                    <div class="min-w-0 bg-gray-50 px-6 py-3 max-[520px]:px-5">
+                        <p class="text-[11px] font-medium leading-4 text-gray-500">{{ __('admin.ai_models.test_dialog.model_name') }}</p>
+                        <p class="mt-0.5 truncate text-sm font-semibold text-gray-900" data-ai-model-test-model-name></p>
+                    </div>
+                    <div class="min-w-0 bg-gray-50 px-6 py-3 max-[520px]:px-5">
+                        <p class="text-[11px] font-medium leading-4 text-gray-500">{{ __('admin.ai_models.test_dialog.model_id') }}</p>
+                        <p class="mt-0.5 break-all font-mono text-xs leading-5 text-gray-700" data-ai-model-test-model-id></p>
+                    </div>
                 </div>
 
-                <form id="modelForm" method="POST" action="{{ route('admin.ai-models.store') }}" class="space-y-6">
-                    @csrf
-                    <input type="hidden" name="_method" id="formMethod" value="POST">
-                    <input type="hidden" name="id" id="modelId" value="">
+                <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-6 max-[520px]:px-5">
+                    <section class="flex min-h-52 flex-col items-center justify-center text-center" data-ai-model-test-loading>
+                        <span class="inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-sky-50 text-sky-700" aria-hidden="true">
+                            <i data-lucide="loader-circle" class="h-7 w-7 animate-spin"></i>
+                        </span>
+                        <p class="mt-5 text-base font-semibold text-gray-900" data-ai-model-test-waiting-copy>{{ __('admin.ai_models.test_dialog.waiting_initial') }}</p>
+                        <p class="mt-2 text-sm tabular-nums text-gray-500" data-ai-model-test-elapsed>{{ __('admin.ai_models.test_dialog.waiting_seconds', ['seconds' => 0]) }}</p>
+                        <p class="mt-4 max-w-md text-xs leading-5 text-gray-400">{{ __('admin.ai_models.test_dialog.background_note') }}</p>
+                    </section>
 
-                    <div>
-                        <label class="block text-sm font-medium text-gray-700 mb-2">{{ __('admin.ai_models.quick_chat') }}</label>
-                        <div class="flex flex-wrap gap-2">
-                            <button type="button" onclick="fillPreset('minimax')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">MiniMax</button>
-                            <button type="button" onclick="fillPreset('minimax_m27')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">MiniMax M2.7</button>
-                            <button type="button" onclick="fillPreset('minimax_highspeed')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">MiniMax Highspeed</button>
-                            <button type="button" onclick="fillPreset('openai')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">OpenAI</button>
-                            <button type="button" onclick="fillPreset('atlascloud')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">Atlas Cloud</button>
-                            <button type="button" onclick="fillPreset('gemini')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">Gemini</button>
-                            <button type="button" onclick="fillPreset('deepseek')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">DeepSeek V4 Flash</button>
-                            <button type="button" onclick="fillPreset('deepseek_v4_pro')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">DeepSeek V4 Pro</button>
-                            <button type="button" onclick="fillPreset('zhipu')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">Zhipu GLM</button>
-                            <button type="button" onclick="fillPreset('volcengine_ark')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">Volcengine Ark</button>
+                    <section class="hidden" data-ai-model-test-success>
+                        <div class="rounded-xl bg-emerald-50 px-4 py-4 text-emerald-950">
+                            <p class="text-sm font-semibold">{{ __('admin.ai_models.test_dialog.success_summary') }}</p>
+                            <p class="mt-1 text-sm leading-6" data-ai-model-test-success-message></p>
                         </div>
-                        <label class="block text-sm font-medium text-gray-700 mt-4 mb-2">{{ __('admin.ai_models.quick_embedding') }}</label>
-                        <div class="flex flex-wrap gap-2">
-                            <button type="button" onclick="fillPreset('openai_embedding')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">OpenAI Embedding</button>
-                            <button type="button" onclick="fillPreset('gemini_embedding')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">Gemini Embedding</button>
-                            <button type="button" onclick="fillPreset('volcengine_ark_embedding')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">Doubao Embedding</button>
-                            <button type="button" onclick="fillPreset('zhipu_embedding')" class="inline-flex items-center px-3 py-1.5 border border-gray-300 rounded-md text-xs font-medium text-gray-700 bg-white hover:bg-gray-50">Zhipu Embedding</button>
-                        </div>
-                        <p class="mt-1 text-xs text-gray-500">{{ __('admin.ai_models.quick_help') }}</p>
-                        <p class="mt-2 text-xs text-amber-700">{{ __('admin.ai_models.gemini_embedding_notice') }}</p>
-                    </div>
+                        <dl class="mt-5 grid grid-cols-2 overflow-hidden rounded-xl border border-gray-200 max-[520px]:grid-cols-1">
+                            @foreach ([
+                                'http-status' => __('admin.ai_models.test_dialog.http_status'),
+                                'duration' => __('admin.ai_models.test_dialog.duration'),
+                                'model-type' => __('admin.ai_models.test_dialog.model_type'),
+                                'workspace' => __('admin.ai_models.test_dialog.workspace_status'),
+                            ] as $metric => $label)
+                                <div class="border-b border-gray-200 px-4 py-3 odd:border-r last:border-b-0 max-[520px]:border-r-0">
+                                    <dt class="text-xs text-gray-500">{{ $label }}</dt>
+                                    <dd class="mt-1 text-sm font-semibold text-gray-900" data-ai-model-test-{{ $metric }}>-</dd>
+                                </div>
+                            @endforeach
+                        </dl>
+                    </section>
 
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                        <div>
-                            <label for="name" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_name') }}</label>
-                            <input type="text" name="name" id="name" required class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" placeholder="{{ __('admin.ai_models.placeholder_name') }}">
+                    <section class="hidden" data-ai-model-test-failure>
+                        <div class="rounded-xl bg-red-50 px-4 py-4 text-red-950">
+                            <p class="text-sm font-semibold" data-ai-model-test-diagnosis-title></p>
+                            <p class="mt-1 text-sm leading-6 text-pretty" data-ai-model-test-diagnosis-reason></p>
                         </div>
-                        <div>
-                            <label for="version" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_version') }}</label>
-                            <input type="text" name="version" id="version" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" placeholder="{{ __('admin.ai_models.placeholder_version') }}">
+                        <div class="mt-5">
+                            <h3 class="text-sm font-semibold text-gray-900">{{ __('admin.ai_models.test_dialog.steps_title') }}</h3>
+                            <ol class="mt-3 space-y-2 text-sm leading-6 text-gray-700" data-ai-model-test-steps></ol>
                         </div>
-                    </div>
+                        <details class="mt-5 rounded-xl border border-gray-200 bg-gray-50" open>
+                            <summary class="gf-disclosure cursor-pointer px-4 py-3 text-sm font-semibold text-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500">{{ __('admin.ai_models.test_dialog.technical_log') }}</summary>
+                            <div class="border-t border-gray-200 px-4 py-3">
+                                <p class="text-xs leading-5 text-gray-500">{{ __('admin.ai_models.test_dialog.log_hint') }}</p>
+                                <pre class="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-3 font-mono text-xs leading-5 text-slate-100" data-ai-model-test-log></pre>
+                            </div>
+                        </details>
+                    </section>
+                </div>
 
-                    <div>
-                        <label for="model_type" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_type') }}</label>
-                        <select name="model_type" id="model_type" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
-                            <option value="chat">{{ __('admin.ai_models.type_chat_option') }}</option>
-                            <option value="embedding">{{ __('admin.ai_models.type_embedding_option') }}</option>
-                        </select>
-                        <p class="mt-1 text-xs text-gray-500">{{ __('admin.ai_models.type_help') }}</p>
-                    </div>
-
-                    <div>
-                        <label for="model_id" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_model_id') }}</label>
-                        <input type="text" name="model_id" id="model_id" required class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" placeholder="{{ __('admin.ai_models.placeholder_model_id') }}">
-                    </div>
-
-                    <div>
-                        <label for="api_key" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_api_key') }}</label>
-                        <input type="password" name="api_key" id="api_key" required class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" placeholder="{{ __('admin.ai_models.placeholder_api_key') }}">
-                        <p id="apiKeyHelp" class="mt-1 text-xs text-gray-500">{{ __('admin.ai_models.api_key_help_create') }}</p>
-                    </div>
-
-                    <div>
-                        <label for="api_url" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_api_url') }}</label>
-                        <input type="url" name="api_url" id="api_url" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" value="https://api.deepseek.com" placeholder="{{ __('admin.ai_models.placeholder_api_url') }}">
-                        <p class="mt-1 text-xs text-gray-500">{{ __('admin.ai_models.api_url_help') }}</p>
-                    </div>
-
-                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                        <div>
-                            <label for="failover_priority" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_failover_priority') }}</label>
-                            <input type="number" name="failover_priority" id="failover_priority" min="1" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" value="100">
-                            <p class="mt-1 text-xs text-gray-500">{{ __('admin.ai_models.failover_priority_help') }}</p>
-                        </div>
-                        <div>
-                            <label for="daily_limit" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_daily_limit') }}</label>
-                            <input type="number" name="daily_limit" id="daily_limit" min="0" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" placeholder="0">
-                            <p class="mt-1 text-xs text-gray-500">{{ __('admin.ai_models.limit_help') }}</p>
-                        </div>
-                        <div id="maxTokensField" class="{{ ($supportsModelMaxTokens ?? false) ? '' : 'hidden' }}">
-                            <label for="max_tokens" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_max_tokens') }}</label>
-                            <input type="number" name="max_tokens" id="max_tokens" min="1" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm" placeholder="{{ __('admin.ai_models.max_tokens_placeholder', ['tokens' => (int) ($contentMaxTokens ?? 8192)]) }}">
-                            <p class="mt-1 text-xs text-gray-500">{{ __('admin.ai_models.max_tokens_help') }}</p>
-                        </div>
-                        <div id="statusField" class="hidden">
-                            <label for="status" class="block text-sm font-medium text-gray-700">{{ __('admin.ai_models.field_status') }}</label>
-                            <select name="status" id="status" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
-                                <option value="active">{{ __('admin.ai_models.status_active') }}</option>
-                                <option value="inactive">{{ __('admin.ai_models.status_inactive') }}</option>
-                            </select>
-                        </div>
-                    </div>
-
-                    <div class="flex justify-end space-x-3 pt-4">
-                        <button type="button" onclick="closeModelModal()" class="px-4 py-2 border border-gray-300 rounded-md text-sm font-medium text-gray-700 bg-white hover:bg-gray-50">
-                            {{ __('admin.button.cancel') }}
-                        </button>
-                        <button type="submit" class="px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700">
-                            {{ __('admin.button.save') }}
-                        </button>
-                    </div>
-                </form>
+                <footer class="flex flex-wrap justify-end gap-2.5 border-t border-gray-100 bg-gray-50 px-6 py-4 max-[520px]:flex-col max-[520px]:px-5">
+                    <a href="#" class="hidden min-h-10 items-center justify-center rounded-lg border border-gray-300 bg-white px-4 text-sm font-medium text-gray-700 transition-[background-color,border-color,color,transform] duration-150 [@media(hover:hover)]:hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 active:scale-[.96] max-[520px]:w-full" data-ai-model-test-edit>{{ __('admin.ai_models.test_dialog.edit_configuration') }}</a>
+                    <button type="button" class="hidden min-h-10 items-center justify-center rounded-lg bg-blue-600 px-4 text-sm font-semibold text-white transition-[background-color,transform] duration-150 [@media(hover:hover)]:hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 active:scale-[.96] disabled:cursor-not-allowed disabled:opacity-50 max-[520px]:w-full" data-ai-model-test-retry>{{ __('admin.ai_models.test_dialog.retest') }}</button>
+                    <button type="button" class="inline-flex min-h-10 items-center justify-center rounded-lg border border-gray-300 bg-white px-4 text-sm font-medium text-gray-700 transition-[background-color,border-color,color,transform] duration-150 [@media(hover:hover)]:hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 active:scale-[.96] max-[520px]:w-full" data-ai-model-test-close>{{ __('admin.ai_models.test_dialog.close') }}</button>
+                </footer>
             </div>
-        </div>
+        </dialog>
+
+        @php
+            $aiModelTestCopy = [
+            'labels' => [
+                'test' => __('admin.ai_models.test'),
+                'testing' => __('admin.ai_models.testing'),
+                'viewResult' => __('admin.ai_models.test_dialog.view_result'),
+                'testingTitle' => __('admin.ai_models.test_dialog.testing_title'),
+                'successTitle' => __('admin.ai_models.test_dialog.success_title'),
+                'failureTitle' => __('admin.ai_models.test_dialog.failure_title'),
+                'waitingSeconds' => __('admin.ai_models.test_dialog.waiting_seconds', ['seconds' => '__SECONDS__']),
+                'waitingInitial' => __('admin.ai_models.test_dialog.waiting_initial'),
+                'waitingChecking' => __('admin.ai_models.test_dialog.waiting_checking'),
+                'waitingExtended' => __('admin.ai_models.test_dialog.waiting_extended'),
+                'workspaceReady' => __('admin.ai_models.test_dialog.workspace_ready'),
+                'workspaceBasic' => __('admin.ai_models.test_dialog.workspace_basic'),
+                'chat' => __('admin.ai_models.test_dialog.chat_type'),
+                'embedding' => __('admin.ai_models.test_dialog.embedding_type'),
+                'milliseconds' => __('admin.ai_models.test_dialog.milliseconds', ['duration' => '__DURATION__']),
+                'unknown' => __('admin.ai_models.test_dialog.unknown'),
+            ],
+            'clientDiagnoses' => [
+                'session_expired' => __('admin.ai_models.test_dialog.client_diagnosis.session_expired'),
+                'web_rate_limited' => __('admin.ai_models.test_dialog.client_diagnosis.web_rate_limited'),
+                'invalid_json' => __('admin.ai_models.test_dialog.client_diagnosis.invalid_json'),
+                'network_failed' => __('admin.ai_models.test_dialog.client_diagnosis.network_failed'),
+                'client_timeout' => __('admin.ai_models.test_dialog.client_diagnosis.client_timeout'),
+                'unexpected_error' => __('admin.ai_models.diagnosis.unexpected_error'),
+            ],
+            ];
+        @endphp
+        <script type="application/json" data-ai-model-test-copy>@json($aiModelTestCopy, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES)</script>
     </div>
+
 @endsection
-
-@push('scripts')
-    <script>
-        const AI_MODELS_I18N = {
-            modalCreate: @json(__('admin.ai_models.modal_create')),
-            modalEdit: @json(__('admin.ai_models.modal_edit')),
-            apiKeyPlaceholder: @json(__('admin.ai_models.placeholder_api_key')),
-            apiKeyPlaceholderKeep: @json(__('admin.ai_models.placeholder_api_key_keep')),
-            apiKeyHelpCreate: @json(__('admin.ai_models.api_key_help_create')),
-            apiKeyHelpEdit: @json(__('admin.ai_models.api_key_help_edit')),
-            apiKeyHelpOriginChange: @json(__('admin.ai_models.api_key_help_origin_change')),
-            confirmDelete: @json(__('admin.ai_models.confirm_delete', ['name' => '__NAME__'])),
-            test: @json(__('admin.ai_models.test')),
-            testing: @json(__('admin.ai_models.testing')),
-            testSuccessPrefix: @json(__('admin.ai_models.test_success_prefix')),
-            testFailedPrefix: @json(__('admin.ai_models.test_failed_prefix')),
-            testNetworkError: @json(__('admin.ai_models.test_network_error')),
-        };
-        const SUPPORTS_MODEL_MAX_TOKENS = @json((bool) ($supportsModelMaxTokens ?? false));
-        const UPDATE_URL_TEMPLATE = @json(\App\Support\AdminWeb::routePath('admin.ai-models.update', ['modelId' => '__MODEL_ID__']));
-        const DELETE_URL_TEMPLATE = @json(\App\Support\AdminWeb::routePath('admin.ai-models.delete', ['modelId' => '__MODEL_ID__']));
-        const TEST_URL_TEMPLATE = @json(\App\Support\AdminWeb::routePath('admin.ai-models.test', ['modelId' => '__MODEL_ID__']));
-
-        const PROVIDER_PRESETS = {
-            minimax: {name: 'MiniMax M3', version: 'M3', model_id: 'MiniMax-M3', api_url: 'https://api.minimax.io', model_type: 'chat'},
-            minimax_m27: {name: 'MiniMax M2.7', version: 'M2.7', model_id: 'MiniMax-M2.7', api_url: 'https://api.minimax.io', model_type: 'chat'},
-            minimax_highspeed: {name: 'MiniMax M2.7 Highspeed', version: 'M2.7', model_id: 'MiniMax-M2.7-highspeed', api_url: 'https://api.minimax.io', model_type: 'chat'},
-            atlascloud: {name: 'Atlas Cloud DeepSeek V4 Pro', version: 'v4', model_id: 'deepseek-ai/deepseek-v4-pro', api_url: 'https://api.atlascloud.ai/v1', model_type: 'chat'},
-            openai: {name: 'GPT-5.6 Terra', version: '5.6', model_id: 'gpt-5.6-terra', api_url: 'https://api.openai.com', model_type: 'chat'},
-            gemini: {name: 'Gemini 3.6 Flash', version: 'v1beta', model_id: 'gemini-3.6-flash', api_url: 'https://generativelanguage.googleapis.com/v1beta', model_type: 'chat'},
-            deepseek: {name: 'DeepSeek V4 Flash', version: 'v4', model_id: 'deepseek-v4-flash', api_url: 'https://api.deepseek.com', model_type: 'chat'},
-            deepseek_v4_pro: {name: 'DeepSeek V4 Pro', version: 'v4', model_id: 'deepseek-v4-pro', api_url: 'https://api.deepseek.com', model_type: 'chat'},
-            zhipu: {name: '智谱 GLM-5.2', version: 'v4', model_id: 'glm-5.2', api_url: 'https://open.bigmodel.cn/api/paas/v4', model_type: 'chat'},
-            volcengine_ark: {name: '火山方舟 Chat', version: 'v3', model_id: '', api_url: 'https://ark.cn-beijing.volces.com/api/v3', model_type: 'chat'},
-            openai_embedding: {name: 'OpenAI Embedding 3 Small', version: '', model_id: 'text-embedding-3-small', api_url: 'https://api.openai.com', model_type: 'embedding'},
-            gemini_embedding: {name: 'Gemini Embedding 2', version: 'v1beta', model_id: 'gemini-embedding-2', api_url: 'https://generativelanguage.googleapis.com/v1beta', model_type: 'embedding'},
-            volcengine_ark_embedding: {name: 'Doubao Embedding', version: 'v3', model_id: 'doubao-embedding-text-240515', api_url: 'https://ark.cn-beijing.volces.com/api/v3', model_type: 'embedding'},
-            zhipu_embedding: {name: '智谱 Embedding-3', version: 'v4', model_id: 'embedding-3', api_url: 'https://open.bigmodel.cn/api/paas/v4', model_type: 'embedding'},
-        };
-
-        function showCreateModelModal() {
-            document.getElementById('modalTitle').textContent = AI_MODELS_I18N.modalCreate;
-            document.getElementById('modelForm').action = @json(route('admin.ai-models.store'));
-            document.getElementById('formMethod').value = 'POST';
-            document.getElementById('modelId').value = '';
-            document.getElementById('statusField').classList.add('hidden');
-            document.getElementById('modelForm').reset();
-            document.getElementById('model_type').value = 'chat';
-            document.getElementById('api_key').required = true;
-            document.getElementById('api_key').placeholder = AI_MODELS_I18N.apiKeyPlaceholder;
-            document.getElementById('apiKeyHelp').textContent = AI_MODELS_I18N.apiKeyHelpCreate;
-            const apiUrlField = document.getElementById('api_url');
-            apiUrlField.value = 'https://api.deepseek.com';
-            apiUrlField.dataset.originalOrigin = '';
-            document.getElementById('failover_priority').value = 100;
-            syncMaxTokensVisibility();
-            document.getElementById('modelModal').classList.remove('hidden');
-        }
-
-        function editModel(model) {
-            document.getElementById('modalTitle').textContent = AI_MODELS_I18N.modalEdit;
-            document.getElementById('modelForm').action = UPDATE_URL_TEMPLATE.replace('__MODEL_ID__', String(model.id));
-            document.getElementById('formMethod').value = 'PUT';
-            document.getElementById('modelId').value = model.id;
-            document.getElementById('name').value = model.name;
-            document.getElementById('version').value = model.version || '';
-            document.getElementById('model_id').value = model.model_id;
-            document.getElementById('model_type').value = model.model_type || 'chat';
-            document.getElementById('api_key').value = '';
-            document.getElementById('api_key').required = false;
-            document.getElementById('api_key').placeholder = AI_MODELS_I18N.apiKeyPlaceholderKeep;
-            document.getElementById('apiKeyHelp').textContent = AI_MODELS_I18N.apiKeyHelpEdit;
-            const apiUrlField = document.getElementById('api_url');
-            apiUrlField.value = model.api_url || '';
-            apiUrlField.dataset.originalOrigin = providerOrigin(apiUrlField.value);
-            document.getElementById('failover_priority').value = model.failover_priority || 100;
-            document.getElementById('daily_limit').value = model.daily_limit || 0;
-            document.getElementById('max_tokens').value = model.max_tokens ?? '';
-            document.getElementById('status').value = model.status || 'active';
-            document.getElementById('statusField').classList.remove('hidden');
-            syncMaxTokensVisibility();
-            document.getElementById('modelModal').classList.remove('hidden');
-        }
-
-        function closeModelModal() {
-            document.getElementById('modelModal').classList.add('hidden');
-        }
-
-        function deleteModel(id, name) {
-            if (!confirm(AI_MODELS_I18N.confirmDelete.replace('__NAME__', name))) {
-                return;
-            }
-
-            const form = document.createElement('form');
-            form.method = 'POST';
-            form.action = DELETE_URL_TEMPLATE.replace('__MODEL_ID__', String(id));
-            form.innerHTML = `
-                <input type="hidden" name="_token" value="{{ csrf_token() }}">
-            `;
-            document.body.appendChild(form);
-            form.submit();
-        }
-
-        async function testModelConnection(id, button) {
-            const resultEl = document.getElementById(`model-test-result-${id}`);
-            const originalText = button.textContent;
-            button.disabled = true;
-            button.textContent = AI_MODELS_I18N.testing;
-            button.classList.add('opacity-60', 'cursor-not-allowed');
-            setModelTestResult(resultEl, 'neutral', AI_MODELS_I18N.testing);
-
-            try {
-                const response = await fetch(TEST_URL_TEMPLATE.replace('__MODEL_ID__', String(id)), {
-                    method: 'POST',
-                    headers: {
-                        'Accept': 'application/json',
-                        'Content-Type': 'application/json',
-                        'X-CSRF-TOKEN': @json(csrf_token()),
-                    },
-                    body: JSON.stringify({}),
-                });
-                const data = await response.json().catch(() => ({}));
-                const message = data.message || (response.ok ? AI_MODELS_I18N.testSuccessPrefix : AI_MODELS_I18N.testFailedPrefix);
-                const duration = data.meta && data.meta.duration_ms ? ` · ${data.meta.duration_ms}ms` : '';
-                setModelTestResult(
-                    resultEl,
-                    response.ok && data.success ? 'success' : 'failed',
-                    `${response.ok && data.success ? AI_MODELS_I18N.testSuccessPrefix : AI_MODELS_I18N.testFailedPrefix}${message}${duration}`
-                );
-            } catch (error) {
-                setModelTestResult(resultEl, 'failed', AI_MODELS_I18N.testNetworkError);
-            } finally {
-                button.disabled = false;
-                button.textContent = originalText;
-                button.classList.remove('opacity-60', 'cursor-not-allowed');
-            }
-        }
-
-        function setModelTestResult(element, state, message) {
-            if (!element) {
-                return;
-            }
-            const classes = {
-                neutral: 'text-slate-500',
-                success: 'text-emerald-700',
-                failed: 'text-red-700',
-            };
-            element.className = `mt-2 text-xs whitespace-normal max-w-xs ${classes[state] || classes.neutral}`;
-            element.textContent = message;
-        }
-
-        function fillPreset(provider) {
-            const preset = PROVIDER_PRESETS[provider];
-            if (!preset) {
-                return;
-            }
-            const apiUrlField = document.getElementById('api_url');
-            const apiKeyField = document.getElementById('api_key');
-            if (document.getElementById('formMethod').value === 'PUT'
-                && providerOrigin(apiUrlField.value) !== providerOrigin(preset.api_url)) {
-                apiKeyField.value = '';
-            }
-            document.getElementById('name').value = preset.name;
-            document.getElementById('version').value = preset.version;
-            document.getElementById('model_id').value = preset.model_id;
-            apiUrlField.value = preset.api_url;
-            document.getElementById('model_type').value = preset.model_type;
-            syncApiKeyRequirement();
-            syncMaxTokensVisibility();
-        }
-
-        function providerOrigin(value) {
-            try {
-                return new URL(String(value || '').trim()).origin.toLowerCase();
-            } catch (error) {
-                return String(value || '').trim().toLowerCase();
-            }
-        }
-
-        function syncApiKeyRequirement() {
-            if (document.getElementById('formMethod').value !== 'PUT') {
-                return;
-            }
-
-            const apiUrlField = document.getElementById('api_url');
-            const apiKeyField = document.getElementById('api_key');
-            const providerChanged = (apiUrlField.dataset.originalOrigin || '') !== providerOrigin(apiUrlField.value);
-            apiKeyField.required = providerChanged;
-            apiKeyField.placeholder = providerChanged
-                ? AI_MODELS_I18N.apiKeyPlaceholder
-                : AI_MODELS_I18N.apiKeyPlaceholderKeep;
-            document.getElementById('apiKeyHelp').textContent = providerChanged
-                ? AI_MODELS_I18N.apiKeyHelpOriginChange
-                : AI_MODELS_I18N.apiKeyHelpEdit;
-        }
-
-        document.getElementById('api_url')?.addEventListener('input', syncApiKeyRequirement);
-
-        function syncMaxTokensVisibility() {
-            const field = document.getElementById('maxTokensField');
-            const input = document.getElementById('max_tokens');
-            const modelType = document.getElementById('model_type')?.value || 'chat';
-            if (!field || !input) {
-                return;
-            }
-
-            const visible = SUPPORTS_MODEL_MAX_TOKENS && modelType === 'chat';
-            field.classList.toggle('hidden', !visible);
-            input.disabled = !visible;
-            if (!visible) {
-                input.value = '';
-            }
-        }
-
-        document.getElementById('model_type')?.addEventListener('change', syncMaxTokensVisibility);
-        syncMaxTokensVisibility();
-
-        window.addEventListener('click', function (event) {
-            const modal = document.getElementById('modelModal');
-            if (event.target === modal) {
-                closeModelModal();
-            }
-        });
-    </script>
-@endpush

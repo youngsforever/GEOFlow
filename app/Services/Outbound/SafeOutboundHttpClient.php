@@ -59,6 +59,7 @@ final class SafeOutboundHttpClient
     public function __construct(
         private readonly HostResolver $resolver,
         private readonly OutboundTransport $transport,
+        private readonly OutboundProxyPolicy $proxyPolicy = new OutboundProxyPolicy(null, []),
     ) {}
 
     /** @param array<string, mixed> $query */
@@ -74,9 +75,14 @@ final class SafeOutboundHttpClient
     }
 
     /** @param array<string, mixed> $data */
-    public function post(PendingRequest $request, string $url, array $data, int $maxBytes): Response
-    {
-        return $this->send($request, 'POST', $url, $data, $maxBytes);
+    public function post(
+        PendingRequest $request,
+        string $url,
+        array $data,
+        int $maxBytes,
+        ?callable $beforeTransport = null,
+    ): Response {
+        return $this->send($request, 'POST', $url, $data, $maxBytes, beforeTransport: $beforeTransport);
     }
 
     /** @param array<string, mixed> $data */
@@ -96,6 +102,7 @@ final class SafeOutboundHttpClient
         int $maxBytes,
         int $maxRedirects = 0,
         ?callable $redirectValidator = null,
+        ?callable $beforeTransport = null,
     ): Response {
         if ($maxBytes < 1 || $maxRedirects < 0 || $maxRedirects > 3) {
             throw new OutboundRequestBlockedException('invalid_request_policy');
@@ -118,12 +125,16 @@ final class SafeOutboundHttpClient
                 }
             }
 
+            if ($beforeTransport !== null) {
+                $beforeTransport();
+            }
+
             try {
                 $response = $this->transport->send($currentRequest, $method, $target, $currentData, $maxBytes, $crossOrigin);
             } catch (OutboundRequestBlockedException|OutboundRequestFailedException $exception) {
                 throw $exception;
-            } catch (\Throwable) {
-                throw new OutboundRequestFailedException;
+            } catch (\Throwable $exception) {
+                throw new OutboundRequestFailedException($exception);
             }
             $this->assertResponseSize($response, $maxBytes);
 
@@ -156,6 +167,24 @@ final class SafeOutboundHttpClient
         }
     }
 
+    private function applyProxyPolicy(ResolvedOutboundTarget $target): ResolvedOutboundTarget
+    {
+        if ($this->privateTargetAllowed($target->host, $target->port)
+            || $target->proxyUrl !== null || ! $this->proxyPolicy->appliesTo($target->host)) {
+            return $target;
+        }
+
+        return new ResolvedOutboundTarget(
+            $target->url,
+            $target->scheme,
+            $target->host,
+            $target->port,
+            $target->addresses,
+            $target->selectedIp,
+            (string) $this->proxyPolicy->proxyUrl,
+        );
+    }
+
     public function resolveTarget(string $url): ResolvedOutboundTarget
     {
         [$normalizedUrl, $scheme, $host, $port] = $this->normalizeUrl($url);
@@ -165,8 +194,8 @@ final class SafeOutboundHttpClient
         }
         try {
             $addresses = $ipLiteral ? [$host] : $this->resolver->resolve($host);
-        } catch (\Throwable) {
-            throw new OutboundRequestFailedException;
+        } catch (\Throwable $exception) {
+            throw new OutboundRequestFailedException($exception);
         }
         $addresses = array_values(array_unique(array_map(static fn (mixed $ip): string => strtolower(trim((string) $ip)), $addresses)));
         if ($addresses === [] || in_array('', $addresses, true)) {
@@ -189,7 +218,7 @@ final class SafeOutboundHttpClient
             }
         }
 
-        return new ResolvedOutboundTarget($normalizedUrl, $scheme, $host, $port, $addresses, $addresses[0]);
+        return $this->applyProxyPolicy(new ResolvedOutboundTarget($normalizedUrl, $scheme, $host, $port, $addresses, $addresses[0]));
     }
 
     /** @return array{string, string, string, int} */

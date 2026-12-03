@@ -2,13 +2,21 @@
 
 namespace App\Services\GeoFlow\AiVisibility;
 
+use App\Data\Ai\SystemAiIdentity;
 use App\Models\AiModel;
 use App\Models\AiSourceProvider;
 use App\Models\AiVisibilityRun;
 use App\Models\AiVisibilitySource;
+use App\Models\AiVisibilityTopic;
+use App\Models\AiVisibilityTopicKeyword;
+use App\Services\Admin\AiModelUsageAttemptFactory;
+use App\Services\AiWorkspace\AiModelInvocationLock;
+use App\Services\AiWorkspace\AiWorkspaceModelUnavailableException;
 use App\Services\GeoFlow\AiUsageQuotaService;
 use App\Services\GeoFlow\AiUsageReservation;
+use Closure;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use RuntimeException;
 use Throwable;
 
@@ -20,13 +28,17 @@ final class AiVisibilityService
         private readonly DeepSeekAnalysisClient $deepSeekAnalysisClient,
         private readonly AiUsageQuotaService $usageQuota,
         private readonly AiProviderEndpointPolicy $endpointPolicy,
+        private readonly AiVisibilityModelExecutionGuard $executionGuard,
+        private readonly AiModelUsageAttemptFactory $usageAttempts,
+        private readonly AiModelInvocationLock $invocationLocks,
     ) {}
 
     /**
      * @param  array<string,mixed>  $options
      */
-    public function runDoubaoArkResponses(AiModel $model, string $keyword, ?string $prompt = null, array $options = []): AiVisibilityRun
+    public function runDoubaoArkResponses(SystemAiIdentity $identity, AiModel $model, string $keyword, ?string $prompt = null, array $options = []): AiVisibilityRun
     {
+        $identity->assertCanCollectVisibility();
         $keyword = $this->normalizeKeyword($keyword);
         $prompt = $this->resolvePrompt($keyword, $prompt);
         $run = $this->createRun([
@@ -39,29 +51,25 @@ final class AiVisibilityService
             'locale' => (string) ($options['locale'] ?? 'zh_CN'),
         ]);
 
-        $reservation = null;
-        try {
-            $this->assertAiModelEnabled($model, 'ark', '豆包 Ark 模型');
-            $reservation = $this->usageQuota->reserveModel($model);
-            if ($reservation === null) {
-                throw new RuntimeException('豆包 Ark 模型已达到每日调用上限');
-            }
-            $result = $this->doubaoArkResponsesClient->answerWithWebSearch($model, $prompt, $options);
-
-            return $this->completeRun($run, $result, modelReservation: $reservation);
-        } catch (Throwable $exception) {
-            if ($reservation !== null) {
-                $this->usageQuota->releaseModel($reservation);
-            }
-            $this->failRun($run, $exception);
-            throw $exception;
-        }
+        return $this->runModelCall(
+            identity: $identity,
+            run: $run,
+            model: $model,
+            bindingType: 'ark',
+            callKeyPrefix: 'ark',
+            operation: 'ai_visibility.collect.ark',
+            maxProviderAttempts: max(1, (int) config('geoflow.ai_visibility.http_retry_attempts', 2)),
+            requestPayload: fn (AiModel $current): AiVisibilityPreparedModelRequest => $this->doubaoArkResponsesClient
+                ->prepareRequest($current, $prompt, $options),
+            provider: fn (AiModel $current, AiVisibilityPreparedModelRequest $prepared): AiVisibilityResult => $this->doubaoArkResponsesClient
+                ->answerWithWebSearch($current, $prompt, $options, $prepared),
+        );
     }
 
     /**
      * @param  array<string,mixed>  $options
      */
-    public function runDoubaoSearchCustom(AiSourceProvider $provider, string $keyword, array $options = []): AiVisibilityRun
+    public function runDoubaoSearchCustom(AiSourceProvider $provider, string $keyword, array $options = [], ?AiVisibilityTopic $topic = null): AiVisibilityRun
     {
         $keyword = $this->normalizeKeyword($keyword);
         $run = $this->createRun([
@@ -71,14 +79,14 @@ final class AiVisibilityService
             'provider_key' => (string) ($provider->provider_key ?? AiSourceProvider::PROVIDER_DOUBAO_SEARCH_CUSTOM),
             'ai_source_provider_id' => (int) $provider->id,
             'locale' => (string) ($options['locale'] ?? 'zh_CN'),
-        ]);
+        ], $topic);
 
         $reservation = null;
         try {
             $this->assertSourceProviderEnabled($provider, '豆包 Search Custom 信源供应商');
             $reservation = $this->usageQuota->reserveProvider($provider);
             if ($reservation === null) {
-                throw new RuntimeException('豆包 Search Custom 信源供应商已达到每日调用上限');
+                throw new RuntimeException('ai_source_provider_quota_exhausted');
             }
             $result = $this->doubaoSearchCustomClient->search(
                 $provider,
@@ -91,8 +99,9 @@ final class AiVisibilityService
             if ($reservation !== null) {
                 $this->usageQuota->releaseProvider($reservation);
             }
-            $this->failRun($run, $exception);
-            throw $exception;
+            $errorCode = $this->safeErrorCode($exception);
+            $this->failRun($run, $errorCode);
+            throw new RuntimeException($errorCode);
         }
     }
 
@@ -100,9 +109,14 @@ final class AiVisibilityService
      * @param  list<AiVisibilitySourceData>  $sources
      * @param  array<string,mixed>  $options
      */
-    public function runDeepSeekAnalysis(AiModel $model, string $keyword, string $prompt, array $sources = [], array $options = []): AiVisibilityRun
+    public function runDeepSeekAnalysis(SystemAiIdentity $identity, AiModel $model, string $keyword, string $prompt, array $sources = [], array $options = [], ?AiVisibilityTopic $topic = null): AiVisibilityRun
     {
+        $identity->assertCanCollectVisibility();
         $keyword = $this->normalizeKeyword($keyword);
+        $prompt = trim($prompt);
+        if ($prompt === '') {
+            throw new RuntimeException('ai_visibility_prompt_missing');
+        }
         $run = $this->createRun([
             'keyword' => $keyword,
             'prompt' => $prompt,
@@ -111,25 +125,85 @@ final class AiVisibilityService
             'ai_model_id' => (int) $model->id,
             'model_id' => (string) ($model->model_id ?? ''),
             'locale' => (string) ($options['locale'] ?? 'zh_CN'),
+        ], $topic);
+
+        return $this->runModelCall(
+            identity: $identity,
+            run: $run,
+            model: $model,
+            bindingType: 'deepseek',
+            callKeyPrefix: 'deepseek',
+            operation: 'ai_visibility.collect.deepseek',
+            maxProviderAttempts: 1,
+            requestPayload: fn (): AiVisibilityPreparedModelRequest => $this->deepSeekAnalysisClient
+                ->prepareRequest($prompt, $sources),
+            provider: fn (AiModel $current, AiVisibilityPreparedModelRequest $prepared): AiVisibilityResult => $this->deepSeekAnalysisClient
+                ->analyze($current, $prompt, $sources, $options, $prepared),
+        );
+    }
+
+    public function runTermCleanup(SystemAiIdentity $identity, AiModel $model, string $prompt): AiVisibilityRun
+    {
+        $identity->assertCanCollectVisibility();
+        $run = $this->createRun([
+            'keyword' => '',
+            'prompt' => $prompt,
+            'provider_type' => AiVisibilityRun::PROVIDER_TERM_CLEANUP,
+            'provider_key' => 'deepseek',
+            'ai_model_id' => $model->id,
+            'model_id' => $model->model_id,
         ]);
 
-        $reservation = null;
-        try {
-            $this->assertAiModelEnabled($model, 'deepseek', 'DeepSeek 分析模型');
-            $reservation = $this->usageQuota->reserveModel($model);
-            if ($reservation === null) {
-                throw new RuntimeException('DeepSeek 分析模型已达到每日调用上限');
-            }
-            $result = $this->deepSeekAnalysisClient->analyze($model, $prompt, $sources, $options);
+        return $this->runModelCall(
+            identity: $identity,
+            run: $run,
+            model: $model,
+            bindingType: 'deepseek',
+            callKeyPrefix: 'term_cleanup',
+            operation: 'ai_visibility.term_cleanup',
+            maxProviderAttempts: 1,
+            requestPayload: fn (): AiVisibilityPreparedModelRequest => $this->deepSeekAnalysisClient->prepareRequest($prompt, []),
+            provider: function (AiModel $current, AiVisibilityPreparedModelRequest $prepared) use ($prompt): AiVisibilityResult {
+                $result = $this->deepSeekAnalysisClient->analyze($current, $prompt, [], ['max_tokens' => config('geoflow.ai_visibility.term_cleanup_max_tokens', 2048), 'timeout' => config('geoflow.ai_visibility.term_cleanup_timeout', 20)], $prepared);
+                if (AiVisibilityTermCleanupClient::parseTopics($result->answerText) === null) {
+                    throw new RuntimeException('ai_term_cleanup_response_invalid');
+                }
 
-            return $this->completeRun($run, $result, modelReservation: $reservation);
-        } catch (Throwable $exception) {
-            if ($reservation !== null) {
-                $this->usageQuota->releaseModel($reservation);
-            }
-            $this->failRun($run, $exception);
-            throw $exception;
-        }
+                return $result;
+            },
+        );
+    }
+
+    public function runCompetitorDetection(SystemAiIdentity $identity, AiModel $model, AiVisibilityRun $source, string $prompt, ?string $executionUuid = null): AiVisibilityRun
+    {
+        $identity->assertCanCollectVisibility();
+        $run = $this->createRun([
+            'uuid' => $executionUuid,
+            'parent_run_id' => $source->id,
+            'keyword' => $source->keyword,
+            'prompt' => $prompt,
+            'provider_type' => AiVisibilityRun::PROVIDER_COMPETITOR_DETECTION,
+            'provider_key' => 'deepseek',
+            'ai_model_id' => $model->id,
+            'model_id' => $model->model_id,
+        ]);
+
+        return $this->runModelCall(
+            identity: $identity,
+            run: $run,
+            model: $model,
+            bindingType: 'deepseek',
+            callKeyPrefix: 'competitor',
+            operation: 'ai_visibility.detect_competitors',
+            maxProviderAttempts: 1,
+            requestPayload: fn (): AiVisibilityPreparedModelRequest => $this->deepSeekAnalysisClient->prepareRequest($prompt, []),
+            provider: function (AiModel $current, AiVisibilityPreparedModelRequest $prepared) use ($prompt): AiVisibilityResult {
+                $result = $this->deepSeekAnalysisClient->analyze($current, $prompt, [], [], $prepared);
+                app(AiVisibilityCompetitorParser::class)->parse($result->answerText);
+
+                return $result;
+            },
+        );
     }
 
     /**
@@ -138,21 +212,24 @@ final class AiVisibilityService
      * @return array{search_run:AiVisibilityRun,analysis_run:AiVisibilityRun}
      */
     public function runDoubaoSearchThenDeepSeekAnalysis(
+        SystemAiIdentity $identity,
         AiSourceProvider $sourceProvider,
         AiModel $analysisModel,
         string $keyword,
         ?string $analysisPrompt = null,
         array $searchOptions = [],
         array $analysisOptions = [],
+        ?AiVisibilityTopic $topic = null,
     ): array {
-        $searchRun = $this->runDoubaoSearchCustom($sourceProvider, $keyword, $searchOptions);
+        $identity->assertCanCollectVisibility();
+        $searchRun = $this->runDoubaoSearchCustom($sourceProvider, $keyword, $searchOptions, $topic);
         $searchRun->load('sources');
         $sources = $this->sourceDataFromRun($searchRun);
         $prompt = $analysisPrompt !== null && trim($analysisPrompt) !== ''
             ? $analysisPrompt
             : $this->defaultAnalysisPrompt($keyword);
 
-        $analysisRun = $this->runDeepSeekAnalysis($analysisModel, $keyword, $prompt, $sources, $analysisOptions);
+        $analysisRun = $this->runDeepSeekAnalysis($identity, $analysisModel, $keyword, $prompt, $sources, $analysisOptions, $topic);
 
         return [
             'search_run' => $searchRun->fresh('sources') ?? $searchRun,
@@ -163,8 +240,17 @@ final class AiVisibilityService
     /**
      * @param  array<string,mixed>  $attributes
      */
-    private function createRun(array $attributes): AiVisibilityRun
+    private function createRun(array $attributes, ?AiVisibilityTopic $topic = null): AiVisibilityRun
     {
+        $keyword = (string) $attributes['keyword'];
+        $isSample = in_array($attributes['provider_type'], AiVisibilityRun::SAMPLE_PROVIDERS, true);
+        $keywordHash = $isSample ? AiVisibilityKeywordNormalizer::hash($keyword) : null;
+        $attributes['keyword_hash'] = $keywordHash;
+        $attributes['ai_visibility_topic_id'] = ! $isSample ? null : ($topic?->id
+            ?? ($keywordHash === AiVisibilityKeywordNormalizer::hash('')
+                ? null
+                : AiVisibilityTopicKeyword::query()->where('keyword_hash', $keywordHash)->value('ai_visibility_topic_id')));
+
         return AiVisibilityRun::query()->create(array_replace([
             'status' => AiVisibilityRun::STATUS_RUNNING,
             'started_at' => now(),
@@ -174,11 +260,21 @@ final class AiVisibilityService
     private function completeRun(
         AiVisibilityRun $run,
         AiVisibilityResult $result,
+        ?SystemAiIdentity $identity = null,
+        ?AiVisibilityModelExecutionSnapshot $snapshot = null,
         ?AiUsageReservation $modelReservation = null,
         ?AiUsageReservation $providerReservation = null,
     ): AiVisibilityRun {
-        return DB::transaction(function () use ($run, $result, $modelReservation, $providerReservation): AiVisibilityRun {
-            $run->update([
+        return DB::transaction(function () use ($run, $result, $identity, $snapshot, $modelReservation, $providerReservation): AiVisibilityRun {
+            if ($identity instanceof SystemAiIdentity && $snapshot instanceof AiVisibilityModelExecutionSnapshot) {
+                $this->executionGuard->assertCurrent($identity, $snapshot, lockForUpdate: true);
+            }
+            $lockedRun = AiVisibilityRun::query()->whereKey((int) $run->id)->lockForUpdate()->first();
+            if (! $lockedRun instanceof AiVisibilityRun
+                || (string) $lockedRun->status !== AiVisibilityRun::STATUS_RUNNING) {
+                throw new AiVisibilityRunDiscardedException('ai_result_discarded');
+            }
+            $attributes = [
                 'provider_key' => $result->providerKey ?? $run->provider_key,
                 'model_id' => $result->modelId ?? $run->model_id,
                 'status' => AiVisibilityRun::STATUS_COMPLETED,
@@ -190,7 +286,8 @@ final class AiVisibilityService
                 'raw_response_json' => $result->rawResponse !== [] ? $result->rawResponse : null,
                 'error_message' => null,
                 'completed_at' => now(),
-            ]);
+            ];
+            $lockedRun->update($attributes);
 
             AiVisibilitySource::query()->where('ai_visibility_run_id', (int) $run->id)->delete();
             foreach ($result->sources as $source) {
@@ -207,27 +304,170 @@ final class AiVisibilityService
                 $this->usageQuota->recordProviderSuccess($providerReservation);
             }
 
-            return $run->fresh('sources') ?? $run;
+            $run->setRawAttributes($lockedRun->getAttributes(), true);
+
+            return $run;
         });
     }
 
-    private function failRun(AiVisibilityRun $run, Throwable $exception): void
+    /**
+     * @param  Closure(AiModel):AiVisibilityPreparedModelRequest  $requestPayload
+     * @param  Closure(AiModel,AiVisibilityPreparedModelRequest):AiVisibilityResult  $provider
+     */
+    private function runModelCall(
+        SystemAiIdentity $identity,
+        AiVisibilityRun $run,
+        AiModel $model,
+        string $bindingType,
+        string $callKeyPrefix,
+        string $operation,
+        int $maxProviderAttempts,
+        Closure $requestPayload,
+        Closure $provider,
+    ): AiVisibilityRun {
+        $snapshot = null;
+        $maxProviderAttempts = max(1, $maxProviderAttempts);
+        for ($providerOrdinal = 1; $providerOrdinal <= $maxProviderAttempts; $providerOrdinal++) {
+            $lock = null;
+            $reservation = null;
+            $providerCalled = false;
+            try {
+                $lock = $this->invocationLocks->acquireForInvocation((int) $model->id, 300);
+                $snapshot ??= $this->executionGuard->snapshotForRun($identity, $run, $model, $bindingType);
+                $current = $this->executionGuard->assertCurrent($identity, $snapshot);
+                $reservation = $this->usageQuota->reserveModel($current);
+                if (! $reservation instanceof AiUsageReservation) {
+                    throw new RuntimeException('ai_model_quota_exhausted');
+                }
+                $current = $this->executionGuard->assertCurrent($identity, $snapshot);
+                $preparedRequest = $requestPayload($current);
+                $attempt = $this->usageAttempts->beginForVisibilityCollection(
+                    model: $current,
+                    identity: $identity,
+                    requestId: (string) $run->uuid,
+                    requestPayload: $preparedRequest->digestPayload,
+                    callKey: sprintf('%s.p%d', $callKeyPrefix, $providerOrdinal),
+                    operation: $operation,
+                    businessSource: 'ai_visibility_collection',
+                    sourceType: AiVisibilityRun::class,
+                    sourceId: (int) $run->id,
+                );
+                $current = $this->executionGuard->assertCurrent($identity, $snapshot);
+                $providerCalled = true;
+                try {
+                    $result = $provider($current, $preparedRequest);
+                } catch (Throwable $exception) {
+                    $this->recordModelAttempt($reservation);
+                    $attempt->failed($this->providerErrorCode($exception));
+                    if ($providerOrdinal < $maxProviderAttempts && $this->isTransientProviderFailure($exception)) {
+                        continue;
+                    }
+
+                    throw new RuntimeException($this->providerErrorCode($exception));
+                }
+
+                try {
+                    $completed = $this->completeRun(
+                        $run,
+                        $result,
+                        identity: $identity,
+                        snapshot: $snapshot,
+                        modelReservation: $reservation,
+                    );
+                } catch (AiVisibilityModelAccessRevokedException $exception) {
+                    $this->recordModelAttempt($reservation);
+                    $attempt->revoked('ai_config_access_revoked', $result->usage);
+                    throw $exception;
+                } catch (Throwable $exception) {
+                    $this->recordModelAttempt($reservation);
+                    $attempt->discarded('ai_result_discarded', $result->usage);
+                    throw new AiVisibilityRunDiscardedException('ai_result_discarded');
+                }
+
+                $attempt->succeeded($result->usage);
+
+                return $completed;
+            } catch (Throwable $exception) {
+                if ($reservation instanceof AiUsageReservation && ! $providerCalled) {
+                    $this->usageQuota->releaseModel($reservation);
+                }
+                $errorCode = $this->safeErrorCode($exception);
+                $this->failRun($run, $errorCode);
+
+                throw new RuntimeException($errorCode);
+            } finally {
+                $this->invocationLocks->release($lock);
+            }
+        }
+
+        throw new RuntimeException('ai_provider_request_failed');
+    }
+
+    private function isTransientProviderFailure(Throwable $exception): bool
     {
-        $run->update([
+        $message = $exception->getMessage();
+
+        return preg_match('/HTTP\s*(?:429|5\d\d)\b/i', $message) === 1
+            || preg_match('/(?:connection|connect|timed?\s*out|cURL\s+error)/i', $message) === 1;
+    }
+
+    private function failRun(AiVisibilityRun $run, Throwable|string $failure): void
+    {
+        $errorCode = is_string($failure) ? $failure : $this->safeErrorCode($failure);
+        AiVisibilityRun::query()
+            ->whereKey((int) $run->id)
+            ->where('status', AiVisibilityRun::STATUS_RUNNING)
+            ->update([
+                'status' => AiVisibilityRun::STATUS_FAILED,
+                'error_message' => $errorCode,
+                'completed_at' => now(),
+            ]);
+        $run->forceFill([
             'status' => AiVisibilityRun::STATUS_FAILED,
-            'error_message' => mb_substr($exception->getMessage(), 0, 4000, 'UTF-8'),
+            'error_message' => $errorCode,
             'completed_at' => now(),
         ]);
     }
 
-    private function assertAiModelEnabled(AiModel $model, string $bindingType, string $label): void
+    private function recordModelAttempt(AiUsageReservation $reservation): void
     {
-        $modelType = trim((string) ($model->model_type ?? ''));
-        if (($model->status ?? 'inactive') !== 'active'
-            || ($modelType !== '' && $modelType !== 'chat')
-            || ! $this->endpointPolicy->acceptsModelApi($bindingType, (string) ($model->api_url ?? ''))) {
-            throw new RuntimeException($label.'不可用或已停用');
+        try {
+            $this->usageQuota->recordModelAttempt($reservation);
+        } catch (Throwable) {
+            // Quota settlement must not replace the stable collection result.
         }
+    }
+
+    private function providerErrorCode(Throwable $exception): string
+    {
+        if (in_array($exception->getMessage(), ['ai_competitor_response_invalid', 'ai_term_cleanup_response_invalid'], true)) {
+            return $exception->getMessage();
+        }
+
+        return preg_match('/(?:HTTP\s*)?(?:401|403)\b/i', $exception->getMessage()) === 1
+            ? 'ai_provider_auth_failed'
+            : 'ai_provider_request_failed';
+    }
+
+    private function safeErrorCode(Throwable $exception): string
+    {
+        if ($exception instanceof AiVisibilityModelAccessRevokedException) {
+            return 'ai_config_access_revoked';
+        }
+        if ($exception instanceof AiVisibilityRunDiscardedException) {
+            return 'ai_result_discarded';
+        }
+        if ($exception instanceof ValidationException) {
+            return 'ai_config_access_revoked';
+        }
+        if ($exception instanceof AiWorkspaceModelUnavailableException) {
+            return 'ai_model_unavailable';
+        }
+        $message = trim($exception->getMessage());
+
+        return preg_match('/\A[a-z0-9_.:-]{1,100}\z/', $message) === 1
+            ? $message
+            : $this->providerErrorCode($exception);
     }
 
     private function assertSourceProviderEnabled(AiSourceProvider $provider, string $label): void

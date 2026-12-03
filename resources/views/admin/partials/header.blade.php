@@ -2,39 +2,46 @@
     $currentAdmin = auth('admin')->user();
     $adminBrandName = $adminBrandName ?? \App\Support\AdminWeb::siteName();
     $isSuperAdmin = $currentAdmin && method_exists($currentAdmin, 'canManageProtectedWorkflows') && $currentAdmin->canManageProtectedWorkflows();
-    $adminRoleLabel = $isSuperAdmin ? __('admin.header.super_admin') : __('admin.header.admin');
+    $adminRoleLabel = $currentAdmin instanceof \App\Models\Admin ? $currentAdmin->roleLabel() : __('admin.header.admin');
+    $authz = app(\App\Services\Admin\AdminAuthorizationService::class);
     $updateNotification = is_array($adminUpdateNotificationPayload ?? null) ? $adminUpdateNotificationPayload : [];
     $updateState = is_array($updateNotification['state'] ?? null) ? $updateNotification['state'] : [];
     $updateLinks = is_array($updateNotification['links'] ?? null) ? $updateNotification['links'] : [];
+    $releaseNotice = is_array($updateNotification['release_notice'] ?? null) ? $updateNotification['release_notice'] : [];
     $hasVersionUpdate = !empty($updateState['is_update_available']);
     $isUpdateCenterEnabled = (bool) config('geoflow.update_center_enabled', true);
     $localeForChangelog = app()->getLocale() === 'en' ? 'en' : 'zh-CN';
-    $updatePayload = is_array($updateState['payload'] ?? null) ? $updateState['payload'] : [];
-    $updateSummary = (string) ($localeForChangelog === 'en'
-        ? ($updatePayload['summary_en'] ?? '')
-        : ($updatePayload['summary_zh'] ?? ''));
+    $updateSummary = (string) ($releaseNotice['summary'] ?? '');
     $changelogLinks = is_array($updateLinks['changelog'] ?? null) ? $updateLinks['changelog'] : [];
     $notificationChangelogUrl = (string) ($changelogLinks[$localeForChangelog] ?? $changelogLinks['zh-CN'] ?? 'https://github.com/yaojingang/GEOFlow/blob/main/docs/CHANGELOG.md');
     $notificationGithubUrl = (string) ($updateLinks['github'] ?? 'https://github.com/yaojingang/GEOFlow');
     $notificationUpdateCenterUrl = $isUpdateCenterEnabled && $isSuperAdmin ? \App\Support\AdminWeb::routePath('admin.system-updates.index') : '';
     $notificationStatus = (string) ($updateState['status'] ?? 'disabled');
     $menu = [
-        'dashboard' => ['route' => 'admin.dashboard', 'name' => __('admin.nav.dashboard')],
-        'analytics' => ['route' => 'admin.analytics', 'name' => __('admin.nav.analytics')],
-        'tasks' => ['route' => 'admin.tasks.index', 'name' => __('admin.nav.tasks')],
-        'distribution' => ['route' => 'admin.distribution.index', 'name' => __('admin.nav.distribution')],
-        'articles' => ['route' => 'admin.articles.index', 'name' => __('admin.nav.articles')],
-        'materials' => ['route' => 'admin.materials.index', 'name' => __('admin.nav.materials')],
-        'ai_config' => ['route' => 'admin.ai.configurator', 'name' => __('admin.nav.ai_config')],
-        'site_settings' => ['route' => 'admin.site-settings.index', 'name' => __('admin.nav.site_settings')],
+        'dashboard' => ['route' => 'admin.dashboard', 'name' => __('admin.nav.dashboard'), 'permission' => 'dashboard.view'],
+        'projects' => ['route' => 'admin.projects.index', 'name' => __('admin.nav.projects'), 'permission' => 'projects.view'],
+        'analytics' => ['route' => 'admin.analytics', 'name' => __('admin.nav.analytics'), 'permission' => 'analytics.view'],
+        'tasks' => ['route' => 'admin.tasks.index', 'name' => __('admin.nav.tasks'), 'permission' => 'tasks.view'],
+        'distribution' => ['route' => 'admin.distribution.index', 'name' => __('admin.nav.distribution'), 'permission' => 'distribution.manage'],
+        'link_pool' => ['route' => 'admin.link-pool.overview', 'name' => __('admin.nav.link_pool'), 'permission' => 'link_pool.view'],
+        'articles' => ['route' => 'admin.articles.index', 'name' => __('admin.nav.articles'), 'permission' => 'articles.view'],
+        'materials' => ['route' => 'admin.materials.index', 'name' => __('admin.nav.materials'), 'permission' => 'materials.view'],
+        'ai_config' => ['route' => 'admin.ai.configurator', 'name' => __('admin.nav.ai_config'), 'permission' => 'ai_config.manage'],
+        'site_settings' => ['route' => 'admin.site-settings.index', 'name' => __('admin.nav.site_settings'), 'permission' => 'site_settings.manage'],
+        'admin_users' => ['route' => 'admin.admin-users.index', 'name' => __('admin.nav.admin_users'), 'permission' => 'admin_users.manage'],
     ];
-    if (!$isSuperAdmin) {
-        unset($menu['distribution']);
-    }
     if ($isSuperAdmin) {
-        $menu['admin_users'] = ['route' => 'admin.admin-users.index', 'name' => __('admin.nav.admin_users')];
+        unset($menu['link_pool']);
     }
+    $menu = array_filter(
+        $menu,
+        static fn (array $item): bool => $authz->allows($currentAdmin, $item['permission']),
+    );
     $subMap = [
+        'admin.projects.index' => 'projects',
+        'admin.projects.create' => 'projects',
+        'admin.projects.show' => 'projects',
+        'admin.projects.edit' => 'projects',
         'admin.analytics' => 'analytics',
         'admin.analytics.content' => 'analytics',
         'admin.analytics.traffic' => 'analytics',
@@ -43,8 +50,14 @@
         'admin.analytics.distribution' => 'analytics',
         'admin.system-updates.index' => 'dashboard',
         'admin.system-updates.check' => 'dashboard',
-        'admin.system-updates.plan' => 'dashboard',
-        'admin.system-updates.backup' => 'dashboard',
+		'admin.system-updates.updater.prepare' => 'dashboard',
+		'admin.system-updates.updater.download' => 'dashboard',
+		'admin.system-updates.updater.update' => 'dashboard',
+		'admin.system-updates.updater.backup' => 'dashboard',
+		'admin.system-updates.updater.rollback' => 'dashboard',
+		'admin.system-updates.updater.verify' => 'dashboard',
+		'admin.system-updates.runs.show' => 'dashboard',
+		'admin.system-updates.backups.show' => 'dashboard',
         'admin.tasks.create' => 'tasks',
         'admin.tasks.edit' => 'tasks',
         'admin.distribution.index' => 'distribution',
@@ -59,8 +72,14 @@
         'admin.distribution.pause' => 'distribution',
         'admin.distribution.activate' => 'distribution',
         'admin.distribution.rotate-secret' => 'distribution',
+        'admin.distribution.city-subsites.index' => 'distribution',
+        'admin.distribution.city-subsites.settings' => 'distribution',
+        'admin.distribution.city-subsites.show' => 'distribution',
         'admin.articles.create' => 'articles',
         'admin.articles.edit' => 'articles',
+        'admin.subsite-contents.index' => 'articles',
+        'admin.subsite-contents.articles.edit' => 'articles',
+        'admin.subsite-contents.intros.edit' => 'articles',
         'admin.manual-publications.index' => 'articles',
         'admin.manual-publications.create' => 'articles',
         'admin.manual-publications.show' => 'articles',
@@ -94,6 +113,7 @@
         'admin.image-libraries.create' => 'materials',
         'admin.image-libraries.edit' => 'materials',
         'admin.image-libraries.detail' => 'materials',
+        'admin.image-libraries.images.create' => 'materials',
         'admin.image-libraries.images.upload' => 'materials',
         'admin.image-libraries.images.delete' => 'materials',
         'admin.image-libraries.detail.update' => 'materials',
@@ -107,6 +127,8 @@
         'admin.ai-models.index' => 'ai_config',
         'admin.ai-source-providers.index' => 'ai_config',
         'admin.ai-prompts' => 'ai_config',
+        'admin.site-settings.friend-links.edit' => 'site_settings',
+        'admin.site-settings.friend-links.update' => 'site_settings',
         'admin.site-settings.sensitive-words' => 'site_settings',
         'admin.site-settings.sensitive-words.store' => 'site_settings',
         'admin.site-settings.sensitive-words.delete' => 'site_settings',
@@ -127,7 +149,7 @@
 <nav class="bg-white shadow-sm border-b">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div class="flex h-16 items-center gap-3 lg:gap-4 min-w-0">
-            <a href="{{ route('admin.dashboard') }}" class="shrink-0 text-lg sm:text-xl font-semibold text-gray-900">{{ $adminBrandName }}</a>
+            <a href="{{ route($currentAdmin instanceof \App\Models\Admin ? $currentAdmin->homeRoute() : 'admin.dashboard') }}" class="shrink-0 text-lg sm:text-xl font-semibold text-gray-900">{{ $adminBrandName }}</a>
             <nav class="hidden md:flex flex-1 min-w-0 items-center">
                 <div class="flex w-full min-w-0 items-center gap-3 lg:gap-5 overflow-x-auto overscroll-x-contain py-2 -my-2 [scrollbar-width:thin]">
                     @foreach ($menu as $key => $item)
@@ -139,6 +161,10 @@
                 </div>
             </nav>
             <div class="flex shrink-0 items-center gap-2 sm:gap-3 ml-auto">
+                <x-admin.project-switcher :project-scope="$projectScope ?? null" variant="legacy" />
+                <button type="button" data-pwa-install hidden aria-label="{{ __('admin.ui_v3.install_workbench_label') }}" class="inline-flex min-h-10 items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 text-sm font-medium text-gray-700 transition-[background-color,color,transform] duration-150 hover:bg-gray-50 active:scale-96 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600">
+                    <i data-lucide="app-window" class="h-4 w-4"></i><span class="hidden lg:inline">{{ __('admin.ui_v3.install_workbench') }}</span>
+                </button>
                 <div class="relative">
                     <button onclick="toggleAdminNotifications()" class="relative rounded-full p-2 text-gray-400 hover:bg-gray-100 hover:text-gray-600 transition-colors duration-200" type="button" aria-label="{{ __('admin.header.notifications.label') }}" title="{{ __('admin.header.notifications.label') }}">
                         <i data-lucide="bell" class="w-5 h-5"></i>
@@ -177,7 +203,7 @@
                             @endif
 
                             <div class="mt-4 space-y-1 rounded-xl bg-gray-50 px-3 py-3 text-xs text-gray-500">
-                                <div>{{ __('admin.header.notifications.current_version', ['version' => (string) ($updateState['current_version'] ?? config('geoflow.app_version', '2.0'))]) }}</div>
+                                <div>{{ __('admin.header.notifications.current_version', ['version' => (string) ($updateState['current_version'] ?? config('geoflow.app_version', '0.0.0-dev'))]) }}</div>
                                 @if(!empty($updateState['latest_version']))
                                     <div>{{ __('admin.header.notifications.latest_version', ['version' => (string) $updateState['latest_version']]) }}</div>
                                 @endif
@@ -218,7 +244,7 @@
                     </select>
                 </div>
                 <div class="relative">
-                    <button onclick="toggleUserMenu()" class="flex items-center space-x-1 text-sm text-gray-600 hover:text-gray-900 transition-colors duration-200" type="button">
+                    <button onclick="toggleUserMenu()" class="gf-user-button flex items-center text-sm text-gray-600 hover:text-gray-900 transition-colors duration-200" type="button">
                         <div class="w-8 h-8 bg-blue-100 rounded-full flex items-center justify-center">
                             <i data-lucide="user" class="w-4 h-4 text-blue-600"></i>
                         </div>
@@ -230,14 +256,16 @@
                             <div class="text-sm text-gray-700">{{ __('admin.header.welcome', ['name' => $currentAdmin->username ?? '']) }}</div>
                             <div class="text-xs text-gray-400">{{ $adminRoleLabel }}</div>
                         </div>
-                        <a href="{{ route('admin.dashboard') }}" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
+                        <a href="{{ route($currentAdmin instanceof \App\Models\Admin ? $currentAdmin->homeRoute() : 'admin.dashboard') }}" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
                             <i data-lucide="home" class="w-4 h-4 inline mr-2"></i>
                             {{ __('admin.nav.back_home') }}
                         </a>
-                        <a href="{{ route('admin.site-settings.index') }}" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
-                            <i data-lucide="settings" class="w-4 h-4 inline mr-2"></i>
-                            {{ __('admin.nav.system_settings') }}
-                        </a>
+                        @if ($authz->allows($currentAdmin, 'site_settings.manage'))
+                            <a href="{{ route('admin.site-settings.index') }}" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
+                                <i data-lucide="settings" class="w-4 h-4 inline mr-2"></i>
+                                {{ __('admin.nav.system_settings') }}
+                            </a>
+                        @endif
                         @if ($isSuperAdmin)
                             <a href="{{ route('admin.admin-users.index') }}" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
                                 <i data-lucide="users" class="w-4 h-4 inline mr-2"></i>
@@ -282,15 +310,6 @@
         <i data-lucide="menu" class="w-5 h-5 text-gray-600"></i>
     </button>
 </div>
-
-<style>
-    .admin-locale-select {
-        background-image: linear-gradient(45deg, transparent 50%, #6b7280 50%), linear-gradient(135deg, #6b7280 50%, transparent 50%);
-        background-position: calc(100% - 8px) 52%, calc(100% - 4px) 52%;
-        background-size: 4px 4px, 4px 4px;
-        background-repeat: no-repeat;
-    }
-</style>
 
 <script>
     function toggleUserMenu() {

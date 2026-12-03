@@ -2,13 +2,14 @@
 
 namespace App\Services\Admin\Analytics;
 
+use App\Data\Admin\ProjectScope;
 use App\Models\AiVisibilityRun;
 use Illuminate\Support\Carbon;
 
 class AiVisibilityAnalyticsFilter
 {
     /** @param array<string, mixed> $input */
-    public static function fromRequest(array $input): self
+    public static function fromRequest(array $input, ?ProjectScope $projectScope = null): self
     {
         $hasDateInput = trim((string) ($input['ai_date_from'] ?? '')) !== ''
             || trim((string) ($input['ai_date_to'] ?? '')) !== '';
@@ -26,6 +27,8 @@ class AiVisibilityAnalyticsFilter
         ], true)) {
             $provider = 'all';
         }
+        $topicInput = $input['ai_topic'] ?? 'all';
+        $topicId = $topicInput === 'all' ? 0 : (int) $topicInput;
 
         return new self(
             preset: $preset,
@@ -33,16 +36,18 @@ class AiVisibilityAnalyticsFilter
             dateTo: $dateTo,
             keyword: mb_substr(trim((string) ($input['ai_keyword'] ?? '')), 0, 160),
             provider: $provider,
+            topicId: max(0, $topicId),
+            projectScope: $projectScope,
         );
     }
 
-    public static function forDays(int $days): self
+    public static function forDays(int $days, ?ProjectScope $projectScope = null): self
     {
         $days = max(1, min(90, $days));
         $preset = in_array($days, [14, 30, 60, 90], true) ? $days.'d' : 'custom';
         $today = Carbon::today();
 
-        return new self($preset, $today->copy()->subDays($days - 1), $today->copy(), '', 'all');
+        return new self($preset, $today->copy()->subDays($days - 1), $today->copy(), '', 'all', 0, $projectScope);
     }
 
     public function __construct(
@@ -51,6 +56,8 @@ class AiVisibilityAnalyticsFilter
         public readonly Carbon $dateTo,
         public readonly string $keyword,
         public readonly string $provider,
+        public readonly int $topicId = 0,
+        public readonly ?ProjectScope $projectScope = null,
     ) {}
 
     public function start(): Carbon
@@ -77,6 +84,7 @@ class AiVisibilityAnalyticsFilter
             'ai_date_to' => $this->dateTo->toDateString(),
             'ai_keyword' => $this->keyword,
             'ai_provider' => $this->provider,
+            'ai_topic' => $this->topicId === 0 ? 'all' : $this->topicId,
         ];
     }
 

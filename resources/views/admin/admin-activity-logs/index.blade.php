@@ -7,7 +7,7 @@
     <div class="px-4 sm:px-0">
         <div class="flex items-center justify-between mb-8">
             <div class="flex items-center space-x-4">
-                <a href="{{ route('admin.admin-users.index') }}" class="text-gray-400 hover:text-gray-600">
+                <a href="{{ route('admin.admin-users.index') }}" aria-label="{{ __('admin.common.back') }}" class="text-gray-400 hover:text-gray-600">
                     <i data-lucide="arrow-left" class="w-5 h-5"></i>
                 </a>
                 <div>
@@ -115,8 +115,7 @@
                                 $detailsText = is_array($decodedDetails)
                                     ? json_encode($decodedDetails, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
                                     : $rawDetails;
-                                $roleRaw = strtolower(trim((string) ($log->admin_role ?? 'admin')));
-                                $isSuperAdmin = in_array($roleRaw, ['super_admin', 'superadmin'], true);
+                                $logRole = \App\Enums\AdminRole::fromRaw($log->admin_role ?? 'admin');
                                 $adminDisplayName = trim((string) ($log->admin?->display_name ?? ''));
                             @endphp
                             <tr class="align-top">
@@ -127,7 +126,7 @@
                                 <td class="px-6 py-4 whitespace-nowrap">
                                     <div class="text-sm font-medium text-gray-900">{{ $adminDisplayName !== '' ? $adminDisplayName : $log->admin_username }}</div>
                                     <div class="text-sm text-gray-500">{{ $log->admin_username }}</div>
-                                    <div class="text-xs text-gray-400">{{ $isSuperAdmin ? __('admin.activity_logs.role_super_admin') : __('admin.activity_logs.role_admin') }}</div>
+                                    <div class="text-xs text-gray-400">{{ $logRole->label() }}</div>
                                 </td>
                                 <td class="px-6 py-4 text-sm text-gray-900 whitespace-nowrap">{{ $log->action }}</td>
                                 <td class="px-6 py-4 text-sm text-gray-500 whitespace-nowrap">

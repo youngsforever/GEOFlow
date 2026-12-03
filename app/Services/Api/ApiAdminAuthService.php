@@ -4,7 +4,7 @@ namespace App\Services\Api;
 
 use App\Exceptions\ApiException;
 use App\Models\Admin;
-use App\Services\GeoFlow\AnonymousUsageTelemetry;
+use App\Services\SystemUpdater\RecoveryState;
 use App\Support\GeoFlow\AdminLoginLockService;
 use Illuminate\Support\Facades\DB;
 
@@ -12,15 +12,15 @@ class ApiAdminAuthService
 {
     public function __construct(
         private ApiTokenService $tokenService,
-        private AdminLoginLockService $loginLockService,
-        private AnonymousUsageTelemetry $anonymousUsageTelemetry,
+        private AdminLoginLockService $loginLockService
     ) {}
 
     /**
      * @return array<string, mixed>
      */
-    public function login(string $username, string $password, string $ipAddress = '', string $userAgent = ''): array
+    public function login(string $username, string $password, string $ipAddress = '', string $userAgent = '', ?array $requestedScopes = null): array
     {
+        app(RecoveryState::class)->assertHttpReady();
         $username = trim($username);
         if ($username === '' || $password === '') {
             $fieldErrors = [];
@@ -41,7 +41,7 @@ class ApiAdminAuthService
             ]);
         }
 
-        $loginResult = DB::transaction(function () use ($username, $password, $ipAddress): array {
+        $loginResult = DB::transaction(function () use ($username, $password, $ipAddress, $requestedScopes): array {
             $admin = Admin::query()
                 ->where('username', $username)
                 ->lockForUpdate()
@@ -55,21 +55,29 @@ class ApiAdminAuthService
             if (! $admin || $status !== 'active' || ! $passwordMatches) {
                 return ['error' => 'invalid_credentials'];
             }
+            if (! $admin->canUseApiTokens()) {
+                return ['error' => 'role_forbidden'];
+            }
 
             $admin->forceFill(['last_login' => now()])->save();
             $this->loginLockService->clearFailedAttempts($username, $ipAddress);
+            $scopes = $requestedScopes === null ? $this->tokenService->getCliLoginScopes()
+                : ManagementScopePolicy::validate($admin, $requestedScopes, array_merge($this->tokenService->getCliLoginScopes(), ManagementScopePolicy::SCOPES));
 
             return [
                 'admin' => $admin,
                 'token' => $this->tokenService->createToken(
                     'CLI Login '.$username.' '.date('Y-m-d H:i:s'),
-                    $this->tokenService->getAvailableScopes(),
+                    $scopes,
                     (int) $admin->id
                 ),
             ];
         });
         if (($loginResult['error'] ?? null) === 'account_locked') {
             throw new ApiException('account_locked', '账号已被锁定，请联系超级管理员处理', 423);
+        }
+        if (($loginResult['error'] ?? null) === 'role_forbidden') {
+            throw new ApiException('forbidden', '当前角色不支持通过 API/CLI 登录', 403);
         }
         if (($loginResult['error'] ?? null) === 'invalid_credentials') {
             if ($this->loginLockService->recordFailedAttempt($username, $ipAddress)) {
@@ -85,7 +93,6 @@ class ApiAdminAuthService
         $admin = $loginResult['admin'];
         /** @var array<string, mixed> $tokenResult */
         $tokenResult = $loginResult['token'];
-        defer(fn () => $this->anonymousUsageTelemetry->reportAdminLogin($admin, 'api'));
 
         return [
             'token' => $tokenResult['token'],
